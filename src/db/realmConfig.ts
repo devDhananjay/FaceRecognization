@@ -14,6 +14,27 @@ export const AEP_SCHEMA: ObjectSchema = {
     desig: 'string',
     org: 'string',
     imageUri: 'string',
-    faceId:'string'
+    faceId: 'string'
   },
 };
+
+
+// ImageModel.ts
+
+export class SavedImage extends Realm.Object<SavedImage> {
+  _id!: string;
+  uri!: string;
+  name!: string;
+  createdAt!: Date;
+
+  static schema = {
+    name: 'SavedImage',
+    primaryKey: '_id',
+    properties: {
+      _id: 'string',
+      uri: 'string',
+      name: 'string',
+      createdAt: 'date',
+    },
+  };
+}

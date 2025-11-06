@@ -446,7 +446,395 @@
 
 
 
-import React, { useState, useCallback } from 'react';
+// import React, { useState, useCallback } from 'react';
+// import {
+//   View,
+//   Text,
+//   Image,
+//   Alert,
+//   StyleSheet,
+//   ScrollView,
+//   TouchableOpacity,
+//   Modal,
+//   Pressable,
+//   ActivityIndicator,
+// } from 'react-native';
+// import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
+// import { FaceRecognitionBridge } from '../components/FaceRecognitionBridge';
+// import uuid from 'react-native-uuid';
+// import { Camera, Image as ImageIcon, UserPlus, Search } from 'lucide-react-native';
+
+// type ActionType = 'add' | 'match' | null;
+
+// export default function App() {
+//   // Only store the image that will be matched
+//   const [matchImageUri, setMatchImageUri] = useState<string | null>(null);
+//   const [action, setAction] = useState<ActionType>(null);
+//   const [modalVisible, setModalVisible] = useState(false);
+//   const [loading, setLoading] = useState(false);
+//   const [loadingMsg, setLoadingMsg] = useState('Processing…');
+
+//   // -------------------------------------------------
+//   // 1. Open picker modal
+//   // -------------------------------------------------
+//   const openImagePicker = (type: ActionType) => {
+//     setAction(type);
+//     setModalVisible(true);
+//   };
+
+//   // -------------------------------------------------
+//   // 2. Pick image(s)
+//   // -------------------------------------------------
+//   const selectImage = async (isCamera: boolean) => {
+//     setModalVisible(false);
+
+//     try {
+//       const options: any = {
+//         mediaType: 'photo' as const,
+//         quality: 0.8,
+//         // Multi-select only for gallery + add mode
+//         selectionLimit: isCamera || action !== 'add' ? 1 : 0,
+//       };
+
+//       const result = isCamera
+//         ? await launchCamera(options)
+//         : await launchImageLibrary(options);
+
+//       const assets = result.assets ?? [];
+//       if (assets.length === 0) return;
+
+//       const uris = assets.map(a => a.uri!).filter(Boolean);
+
+//       // -------------------------------------------------
+//       // ADD MODE: no preview, just bulk-add
+//       // -------------------------------------------------
+//       if (action === 'add') {
+//         await bulkAddFaces(uris);
+//         return;
+//       }
+
+//       // -------------------------------------------------
+//       // MATCH MODE: show preview of first image only
+//       // -------------------------------------------------
+//       const firstUri = uris[0];
+//       setMatchImageUri(firstUri);
+//       await handleMatchFace(firstUri);
+//     } catch (e: any) {
+//       Alert.alert('Error', e.message || 'Failed to pick image(s)');
+//     }
+//   };
+
+//   // -------------------------------------------------
+//   // 3. Bulk add (no preview)
+//   // -------------------------------------------------
+//   const bulkAddFaces = async (uris: string[]) => {
+//     if (uris.length === 0) return;
+
+//     setLoading(true);
+//     setLoadingMsg(`Adding ${uris.length} face${uris.length > 1 ? 's' : ''}…`);
+
+//     const results = { success: 0, failed: 0, errors: [] as string[] };
+
+//     for (let i = 0; i < uris.length; i++) {
+//       const uri = uris[i];
+//       setLoadingMsg(`Adding face ${i + 1}/${uris.length}…`);
+
+//       try {
+//         const faceId = uuid.v4().toString();
+//         const name = `Person_${faceId.slice(0, 6)}`;
+//         await FaceRecognitionBridge.addFace(uri, name, faceId);
+//         results.success++;
+//       } catch (err: any) {
+//         results.failed++;
+//         results.errors.push(err.message || 'Unknown error');
+//       }
+//     }
+
+//     setLoading(false);
+
+//     // Summary alert
+//     const lines = [
+//       `${results.success} face${results.success !== 1 ? 's' : ''} added`,
+//     ];
+//     if (results.failed) lines.push(`${results.failed} failed`);
+//     Alert.alert('Bulk Add Complete', lines.join('\n'), [{ text: 'OK' }]);
+//   };
+
+//   // -------------------------------------------------
+//   // 4. Match single face
+//   // -------------------------------------------------
+//   const handleMatchFace = async (uri: string) => {
+//     try {
+//       const result = await FaceRecognitionBridge.checkFaceExist(uri, 0.75);
+//       if (result.exists) {
+//         Alert.alert('Face recognized successfully.');
+//       } else {
+//         Alert.alert('No Match', 'No similar face found.');
+//       }
+//     } catch (e: any) {
+//       Alert.alert('Error', e.message || 'Failed to match face');
+//     }
+//   };
+
+//   // -------------------------------------------------
+//   // 5. Clear match preview
+//   // -------------------------------------------------
+//   const clearMatchImage = () => setMatchImageUri(null);
+
+//   return (
+//     <ScrollView contentContainerStyle={styles.container}>
+//       <Text style={styles.title}>Face Recognition</Text>
+//       <Text style={styles.subtitle}>Add or identify faces securely</Text>
+
+//       {/* ---------- MATCH IMAGE PREVIEW (ONLY) ---------- */}
+//       {matchImageUri ? (
+//         <View style={styles.previewContainer}>
+//           <Image source={{ uri: matchImageUri }} style={styles.preview} resizeMode="cover" />
+//           <TouchableOpacity style={styles.clearButton} onPress={clearMatchImage}>
+//             {/* <X size={20} color="#fff" /> */}
+//           </TouchableOpacity>
+//         </View>
+//       ) : (
+//         <View style={styles.placeholder}>
+//           <Search size={48} color="#ccc" />
+//           <Text style={styles.placeholderText}>No image selected</Text>
+//         </View>
+//       )}
+
+//       {/* ---------- ACTION BUTTONS ---------- */}
+//       <View style={styles.actions}>
+//         <ActionButton
+//           icon={<UserPlus size={24} color="#4F46E5" />}
+//           title="Add New Face(s)"
+//           subtitle="Enroll one or many persons"
+//           onPress={() => openImagePicker('add')}
+//           color="#4F46E5"
+//         />
+//         <View style={styles.buttonSpacer} />
+//         <ActionButton
+//           icon={<Search size={24} color="#10B981" />}
+//           title="Match Face"
+//           subtitle="Find existing person"
+//           onPress={() => openImagePicker('match')}
+//           color="#10B981"
+//         />
+//       </View>
+
+//       {/* ---------- SOURCE MODAL ---------- */}
+//       <Modal
+//         transparent
+//         visible={modalVisible}
+//         animationType="fade"
+//         onRequestClose={() => setModalVisible(false)}
+//       >
+//         <Pressable style={styles.modalOverlay} onPress={() => setModalVisible(false)}>
+//           <View style={styles.modalContent}>
+//             <Text style={styles.modalTitle}>
+//               {action === 'add' ? 'Add Face(s) From' : 'Match Face From'}
+//             </Text>
+
+//             <TouchableOpacity style={styles.modalOption} onPress={() => selectImage(true)}>
+//               <Camera size={28} color="#4F46E5" />
+//               <Text style={styles.modalOptionText}>Take Photo</Text>
+//             </TouchableOpacity>
+
+//             <View style={styles.divider} />
+
+//             <TouchableOpacity style={styles.modalOption} onPress={() => selectImage(false)}>
+//               <ImageIcon size={28} color="#10B981" />
+//               <Text style={styles.modalOptionText}>
+//                 {action === 'add' ? 'Choose Multiple from Gallery' : 'Choose from Gallery'}
+//               </Text>
+//             </TouchableOpacity>
+
+//             <TouchableOpacity style={styles.cancelButton} onPress={() => setModalVisible(false)}>
+//               <Text style={styles.cancelText}>Cancel</Text>
+//             </TouchableOpacity>
+//           </View>
+//         </Pressable>
+//       </Modal>
+
+//       {/* ---------- FULL-SCREEN LOADER ---------- */}
+//       <Modal transparent visible={loading} animationType="fade">
+//         <View style={styles.loaderOverlay}>
+//           <View style={styles.loaderBox}>
+//             <ActivityIndicator size="large" color="#4F46E5" />
+//             <Text style={styles.loaderText}>{loadingMsg}</Text>
+//           </View>
+//         </View>
+//       </Modal>
+//     </ScrollView>
+//   );
+// }
+
+// /* -------------------------------------------------
+//    Reusable Action Button
+//    ------------------------------------------------- */
+// const ActionButton = ({ icon, title, subtitle, onPress, color }: any) => (
+//   <TouchableOpacity style={[styles.actionButton, { borderColor: color }]} onPress={onPress}>
+//     <View style={[styles.iconCircle, { backgroundColor: color + '20' }]}>
+//       {icon}
+//     </View>
+//     <View style={styles.actionText}>
+//       <Text style={styles.actionTitle}>{title}</Text>
+//       <Text style={styles.actionSubtitle}>{subtitle}</Text>
+//     </View>
+//   </TouchableOpacity>
+// );
+
+// /* -------------------------------------------------
+//    Styles
+//    ------------------------------------------------- */
+// const styles = StyleSheet.create({
+//   container: {
+//     flexGrow: 1,
+//     paddingVertical: 40,
+//     paddingHorizontal: 24,
+//     backgroundColor: '#F9FAFB',
+//     alignItems: 'center',
+//   },
+//   title: { fontSize: 28, fontWeight: '800', color: '#1F2937', marginBottom: 6 },
+//   subtitle: { fontSize: 16, color: '#6B7280', marginBottom: 32 },
+
+//   /* ---- PREVIEW (MATCH ONLY) ---- */
+//   previewContainer: {
+//     position: 'relative',
+//     marginVertical: 24,
+//   },
+//   preview: {
+//     width: 260,
+//     height: 260,
+//     borderRadius: 16,
+//     shadowColor: '#000',
+//     shadowOffset: { width: 0, height: 4 },
+//     shadowOpacity: 0.1,
+//     shadowRadius: 12,
+//     elevation: 8,
+//   },
+//   clearButton: {
+//     position: 'absolute',
+//     top: 8,
+//     right: 8,
+//     backgroundColor: 'rgba(0,0,0,0.6)',
+//     padding: 8,
+//     borderRadius: 20,
+//   },
+
+//   placeholder: {
+//     width: 260,
+//     height: 260,
+//     borderRadius: 16,
+//     backgroundColor: '#F3F4F6',
+//     justifyContent: 'center',
+//     alignItems: 'center',
+//     borderWidth: 2,
+//     borderColor: '#E5E7EB',
+//     borderStyle: 'dashed',
+//     marginVertical: 24,
+//   },
+//   placeholderText: { marginTop: 12, color: '#9CA3AF', fontSize: 16 },
+
+//   actions: { width: '100%', gap: 16 },
+//   buttonSpacer: { height: 16 },
+
+//   actionButton: {
+//     flexDirection: 'row',
+//     alignItems: 'center',
+//     backgroundColor: '#fff',
+//     padding: 20,
+//     borderRadius: 16,
+//     borderWidth: 1.5,
+//     shadowColor: '#000',
+//     shadowOffset: { width: 0, height: 2 },
+//     shadowOpacity: 0.05,
+//     shadowRadius: 8,
+//     elevation: 4,
+//   },
+//   iconCircle: {
+//     width: 56,
+//     height: 56,
+//     borderRadius: 28,
+//     justifyContent: 'center',
+//     alignItems: 'center',
+//     marginRight: 16,
+//   },
+//   actionText: { flex: 1 },
+//   actionTitle: { fontSize: 18, fontWeight: '600', color: '#1F2937' },
+//   actionSubtitle: { fontSize: 14, color: '#6B7280', marginTop: 2 },
+
+//   /* ---- MODAL ---- */
+//   modalOverlay: {
+//     flex: 1,
+//     backgroundColor: 'rgba(0,0,0,0.5)',
+//     justifyContent: 'center',
+//     alignItems: 'center',
+//   },
+//   modalContent: {
+//     backgroundColor: '#fff',
+//     borderRadius: 20,
+//     padding: 24,
+//     width: '85%',
+//     shadowColor: '#000',
+//     shadowOffset: { width: 0, height: 10 },
+//     shadowOpacity: 0.25,
+//     shadowRadius: 20,
+//     elevation: 10,
+//   },
+//   modalTitle: {
+//     fontSize: 20,
+//     fontWeight: '700',
+//     color: '#1F2937',
+//     textAlign: 'center',
+//     marginBottom: 24,
+//   },
+//   modalOption: {
+//     flexDirection: 'row',
+//     alignItems: 'center',
+//     paddingVertical: 16,
+//   },
+//   modalOptionText: {
+//     fontSize: 18,
+//     color: '#1F2937',
+//     marginLeft: 16,
+//     fontWeight: '500',
+//   },
+//   divider: { height: 1, backgroundColor: '#E5E7EB', marginVertical: 8 },
+//   cancelButton: { marginTop: 16, paddingVertical: 12 },
+//   cancelText: { textAlign: 'center', color: '#EF4444', fontSize: 16, fontWeight: '600' },
+
+//   /* ---- LOADER ---- */
+//   loaderOverlay: {
+//     flex: 1,
+//     backgroundColor: 'rgba(0,0,0,0.6)',
+//     justifyContent: 'center',
+//     alignItems: 'center',
+//   },
+//   loaderBox: {
+//     backgroundColor: '#fff',
+//     padding: 32,
+//     borderRadius: 16,
+//     alignItems: 'center',
+//     shadowColor: '#000',
+//     shadowOffset: { width: 0, height: 4 },
+//     shadowOpacity: 0.2,
+//     shadowRadius: 12,
+//     elevation: 8,
+//   },
+//   loaderText: {
+//     marginTop: 16,
+//     fontSize: 16,
+//     color: '#4F46E5',
+//     fontWeight: '600',
+//   },
+// });
+
+
+
+
+
+
+
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -458,21 +846,61 @@ import {
   Modal,
   Pressable,
   ActivityIndicator,
+  FlatList,
 } from 'react-native';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import { FaceRecognitionBridge } from '../components/FaceRecognitionBridge';
 import uuid from 'react-native-uuid';
-import { Camera, Image as ImageIcon, UserPlus, Search } from 'lucide-react-native';
+import Realm from 'realm';
+import { Camera, Image as ImageIcon, UserPlus, Search, Image as ImageListIcon } from 'lucide-react-native';
+import { SavedImage } from '../db/realmConfig'; 
 
 type ActionType = 'add' | 'match' | null;
 
 export default function App() {
-  // Only store the image that will be matched
+  // Existing state
   const [matchImageUri, setMatchImageUri] = useState<string | null>(null);
   const [action, setAction] = useState<ActionType>(null);
   const [modalVisible, setModalVisible] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingMsg, setLoadingMsg] = useState('Processing…');
+
+  // New state for Realm and saved images
+  const [realm, setRealm] = useState<Realm | null>(null);
+  const [savedImages, setSavedImages] = useState<SavedImage[]>([]);
+  const [imageModalVisible, setImageModalVisible] = useState(false);
+
+  // Initialize Realm
+  useEffect(() => {
+    const initRealm = async () => {
+      try {
+        const newRealm = await Realm.open({
+          schema: [SavedImage],
+          path: 'savedImages.realm',
+        });
+        setRealm(newRealm);
+        
+        // Load existing images
+        const images = newRealm.objects<SavedImage>('SavedImage').sorted('createdAt', true);
+        setSavedImages(Array.from(images));
+        
+        // Listen for changes
+        images.addListener((images, changes) => {
+          setSavedImages(Array.from(images));
+        });
+        
+        return () => {
+          images.removeAllListeners();
+          newRealm.close();
+        };
+      } catch (error) {
+        console.error('Failed to open Realm:', error);
+        Alert.alert('Error', 'Failed to initialize local database');
+      }
+    };
+
+    initRealm();
+  }, []);
 
   // -------------------------------------------------
   // 1. Open picker modal
@@ -525,30 +953,41 @@ export default function App() {
   };
 
   // -------------------------------------------------
-  // 3. Bulk add (no preview)
+  // 3. Bulk add (no preview) - UPDATED TO SAVE TO REALM
   // -------------------------------------------------
   const bulkAddFaces = async (uris: string[]) => {
-    if (uris.length === 0) return;
+    if (uris.length === 0 || !realm) return;
 
     setLoading(true);
     setLoadingMsg(`Adding ${uris.length} face${uris.length > 1 ? 's' : ''}…`);
 
     const results = { success: 0, failed: 0, errors: [] as string[] };
 
-    for (let i = 0; i < uris.length; i++) {
-      const uri = uris[i];
-      setLoadingMsg(`Adding face ${i + 1}/${uris.length}…`);
+    realm.write(() => {
+      for (let i = 0; i < uris.length; i++) {
+        const uri = uris[i];
+        try {
+          // Save image to Realm
+          const imageId = uuid.v4().toString();
+          const name = `Person_${imageId.slice(0, 6)}`;
+          
+          // Create and save the image record
+          realm.create('SavedImage', {
+            _id: imageId,
+            uri: uri,
+            name: name,
+            createdAt: new Date(),
+          });
 
-      try {
-        const faceId = uuid.v4().toString();
-        const name = `Person_${faceId.slice(0, 6)}`;
-        await FaceRecognitionBridge.addFace(uri, name, faceId);
-        results.success++;
-      } catch (err: any) {
-        results.failed++;
-        results.errors.push(err.message || 'Unknown error');
+          // Add to face recognition
+          FaceRecognitionBridge.addFace(uri, name, imageId);
+          results.success++;
+        } catch (err: any) {
+          results.failed++;
+          results.errors.push(err.message || 'Unknown error');
+        }
       }
-    }
+    });
 
     setLoading(false);
 
@@ -565,9 +1004,9 @@ export default function App() {
   // -------------------------------------------------
   const handleMatchFace = async (uri: string) => {
     try {
-      const result = await FaceRecognitionBridge.checkFaceExist(uri, 0.75);
+      const result = await FaceRecognitionBridge.checkFaceExist(uri, 0.6);
       if (result.exists) {
-        Alert.alert('Face recognized successfully.');
+        Alert.alert('Face recognized successfully.',`Confidence ${(result.confidence * 100).toFixed(0)}%`);
       } else {
         Alert.alert('No Match', 'No similar face found.');
       }
@@ -581,8 +1020,67 @@ export default function App() {
   // -------------------------------------------------
   const clearMatchImage = () => setMatchImageUri(null);
 
+  // -------------------------------------------------
+  // 6. Delete image from Realm
+  // -------------------------------------------------
+  const deleteImage = (imageId: string) => {
+    if (!realm) return;
+    
+    Alert.alert(
+      'Delete Image',
+      'Are you sure you want to delete this image?',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: () => {
+            realm.write(() => {
+              const image = realm.objectForPrimaryKey<SavedImage>('SavedImage', imageId);
+              if (image) {
+                realm.delete(image);
+                FaceRecognitionBridge.deleteFace(imageId)
+              }
+            });
+          },
+        },
+      ]
+    );
+  };
+
+  // -------------------------------------------------
+  // 7. Render saved image item
+  // -------------------------------------------------
+  const renderSavedImage = ({ item }: { item: SavedImage }) => (
+    <View style={styles.imageItem}>
+      <Image source={{ uri: item.uri }} style={styles.savedImage} resizeMode="cover" />
+      <View style={styles.imageInfo}>
+        <Text style={styles.imageName} numberOfLines={1}>{item.name}</Text>
+        <Text style={styles.imageDate}>
+          {item.createdAt.toLocaleDateString()}
+        </Text>
+      </View>
+      <TouchableOpacity 
+        style={styles.deleteButton} 
+        onPress={() => deleteImage(item._id)}
+        activeOpacity={0.7}
+      >
+        <Text style={styles.deleteText}>Delete</Text>
+      </TouchableOpacity>
+    </View>
+  );
+
+  // -------------------------------------------------
+  // 8. Open saved images modal
+  // -------------------------------------------------
+  const openSavedImages = () => {
+    setImageModalVisible(true);
+  };
+
+
+  
   return (
-    <ScrollView contentContainerStyle={styles.container}>
+    <ScrollView  contentContainerStyle={styles.container}>
       <Text style={styles.title}>Face Recognition</Text>
       <Text style={styles.subtitle}>Add or identify faces securely</Text>
 
@@ -618,6 +1116,15 @@ export default function App() {
           onPress={() => openImagePicker('match')}
           color="#10B981"
         />
+        <View style={styles.buttonSpacer} />
+        <ActionButton
+          icon={<ImageListIcon size={24} color="#F59E0B" />}
+          title="Show Saved Images"
+          subtitle={`View ${savedImages.length} saved face${savedImages.length !== 1 ? 's' : ''}`}
+          onPress={openSavedImages}
+          color="#F59E0B"
+        />
+        <View style={{height:50}}></View>
       </View>
 
       {/* ---------- SOURCE MODAL ---------- */}
@@ -652,6 +1159,44 @@ export default function App() {
             </TouchableOpacity>
           </View>
         </Pressable>
+      </Modal>
+
+      {/* ---------- SAVED IMAGES MODAL ---------- */}
+      <Modal
+        animationType="slide"
+        transparent={false}
+        visible={imageModalVisible}
+        onRequestClose={() => setImageModalVisible(false)}
+      >
+        <View style={styles.imageModalContainer}>
+          <View style={styles.imageModalHeader}>
+            <Text style={styles.imageModalTitle}>Saved Faces ({savedImages.length})</Text>
+            <TouchableOpacity 
+              style={styles.closeModalButton} 
+              onPress={() => setImageModalVisible(false)}
+            >
+              <Text style={styles.closeModalText}>Close</Text>
+            </TouchableOpacity>
+          </View>
+          
+          {savedImages.length === 0 ? (
+            <View style={styles.emptyState}>
+              <ImageListIcon size={64} color="#D1D5DB" />
+              <Text style={styles.emptyStateText}>No saved images yet</Text>
+              <Text style={styles.emptyStateSubtext}>
+                Add faces using the "Add New Face(s)" button
+              </Text>
+            </View>
+          ) : (
+            <FlatList
+              data={savedImages}
+              renderItem={renderSavedImage}
+              keyExtractor={(item) => item._id}
+              contentContainerStyle={styles.imageList}
+              showsVerticalScrollIndicator={false}
+            />
+          )}
+        </View>
       </Modal>
 
       {/* ---------- FULL-SCREEN LOADER ---------- */}
@@ -692,6 +1237,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 24,
     backgroundColor: '#F9FAFB',
     alignItems: 'center',
+   
   },
   title: { fontSize: 28, fontWeight: '800', color: '#1F2937', marginBottom: 6 },
   subtitle: { fontSize: 16, color: '#6B7280', marginBottom: 32 },
@@ -801,6 +1347,102 @@ const styles = StyleSheet.create({
   divider: { height: 1, backgroundColor: '#E5E7EB', marginVertical: 8 },
   cancelButton: { marginTop: 16, paddingVertical: 12 },
   cancelText: { textAlign: 'center', color: '#EF4444', fontSize: 16, fontWeight: '600' },
+
+  /* ---- IMAGE MODAL ---- */
+  imageModalContainer: {
+    flex: 1,
+    backgroundColor: '#F9FAFB',
+  },
+  imageModalHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    padding: 20,
+    backgroundColor: '#fff',
+    borderBottomWidth: 1,
+    borderBottomColor: '#E5E7EB',
+  },
+  imageModalTitle: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: '#1F2937',
+  },
+  closeModalButton: {
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+  },
+  closeModalText: {
+    color: '#EF4444',
+    fontSize: 16,
+    fontWeight: '600',
+  },
+  imageList: {
+    padding: 16,
+  },
+  imageItem: {
+    flexDirection: 'row',
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 4,
+    elevation: 2,
+    alignItems: 'center',
+  },
+  savedImage: {
+    width: 60,
+    height: 60,
+    borderRadius: 8,
+    marginRight: 12,
+  },
+  imageInfo: {
+    flex: 1,
+  },
+  imageName: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#1F2937',
+    marginBottom: 2,
+  },
+  imageDate: {
+    fontSize: 14,
+    color: '#6B7280',
+  },
+  deleteButton: {
+    backgroundColor: '#EF4444',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+  },
+  deleteText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+
+  /* ---- EMPTY STATE ---- */
+  emptyState: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingTop: 100,
+  },
+  emptyStateText: {
+    fontSize: 18,
+    fontWeight: '600',
+    color: '#6B7280',
+    marginTop: 16,
+  },
+  emptyStateSubtext: {
+    fontSize: 14,
+    color: '#9CA3AF',
+    textAlign: 'center',
+    marginTop: 8,
+    paddingHorizontal: 32,
+  },
 
   /* ---- LOADER ---- */
   loaderOverlay: {

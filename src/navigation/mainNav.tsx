@@ -95,7 +95,7 @@ export default function Main() {
         tabBar={(props) => <AnimatedGradientTabBar {...props} />}
       >
         <Tab.Screen name="Home" component={AccessListScreen} />
-        <Tab.Screen name="Add Face" component={AddFace} />
+        {/* <Tab.Screen name="Add Face" component={AddFace} /> */}
       </Tab.Navigator>
     </NavigationContainer>
   );

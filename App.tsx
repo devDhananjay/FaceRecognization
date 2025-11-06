@@ -411,7 +411,7 @@
 import { Text } from 'react-native'
 import Main from './src/navigation/mainNav'
 import { Realm, RealmProvider, useRealm, useQuery } from '@realm/react'
-import { AEP_SCHEMA } from './src/db/realmConfig'
+import { AEP_SCHEMA, SavedImage } from './src/db/realmConfig'
 import { useEffect } from 'react'
 import SplashScreen from 'react-native-splash-screen'
 
@@ -420,7 +420,7 @@ const App = () => {
     SplashScreen.hide();
   }, []);
   return (
-    <RealmProvider schema={[AEP_SCHEMA]}>
+    <RealmProvider schema={[SavedImage]}>
       <Main />
     </RealmProvider>
   )
