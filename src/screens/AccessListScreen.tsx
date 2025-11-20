@@ -853,7 +853,8 @@ import { FaceRecognitionBridge } from '../components/FaceRecognitionBridge';
 import uuid from 'react-native-uuid';
 import Realm from 'realm';
 import { Camera, Image as ImageIcon, UserPlus, Search, Image as ImageListIcon } from 'lucide-react-native';
-import { SavedImage } from '../db/realmConfig'; 
+import { SavedImage } from '../db/realmConfig';
+import FaceMatchModal from '../components/FaceMatchModal'; 
 
 type ActionType = 'add' | 'match' | null;
 
@@ -869,6 +870,12 @@ export default function App() {
   const [realm, setRealm] = useState<Realm | null>(null);
   const [savedImages, setSavedImages] = useState<SavedImage[]>([]);
   const [imageModalVisible, setImageModalVisible] = useState(false);
+
+  // State for Face Match Modal
+  const [faceMatchModalVisible, setFaceMatchModalVisible] = useState(false);
+  const [uploadedImageUri, setUploadedImageUri] = useState<string | null>(null);
+  const [matchedUserImage, setMatchedUserImage] = useState<string | null>(null);
+  const [matchedConfidence, setMatchedConfidence] = useState(0);
 
   // Initialize Realm
   useEffect(() => {
@@ -1005,8 +1012,17 @@ export default function App() {
   const handleMatchFace = async (uri: string) => {
     try {
       const result = await FaceRecognitionBridge.checkFaceExist(uri, 0.6);
-      if (result.exists) {
-        Alert.alert('Face recognized successfully.',`Confidence ${(result.confidence * 100).toFixed(0)}%`);
+      if (result.exists && realm) {
+        // Find the matched user's image from Realm
+        const matchedImage = realm.objectForPrimaryKey<SavedImage>('SavedImage', result.matchedId);
+        
+        // Set modal data
+        setUploadedImageUri(uri); // Store uploaded image
+        setMatchedConfidence(result.confidence * 100);
+        setMatchedUserImage(matchedImage?.uri || null);
+        
+        // Show custom modal
+        setFaceMatchModalVisible(true);
       } else {
         Alert.alert('No Match', 'No similar face found.');
       }
@@ -1208,6 +1224,15 @@ export default function App() {
           </View>
         </View>
       </Modal>
+
+      {/* ---------- FACE MATCH MODAL ---------- */}
+      <FaceMatchModal
+        visible={faceMatchModalVisible}
+        onClose={() => setFaceMatchModalVisible(false)}
+        uploadedImage={uploadedImageUri}
+        matchedUserImage={matchedUserImage}
+        confidence={matchedConfidence}
+      />
     </ScrollView>
   );
 }

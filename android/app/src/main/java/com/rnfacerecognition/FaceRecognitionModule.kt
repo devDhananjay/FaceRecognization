@@ -1682,10 +1682,33 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.sqrt
 
-// Model for each stored face
-data class StoredFace(val id: String, var name: String, var landmarks: List<Pair<Float, Float>>)
+/**
+ * Enhanced Offline Face Recognition with FaceNet (512-dim embeddings)
+ * Uses TensorFlow Lite - Completely offline and accurate
+ */
+
+// Model for storing face with embeddings (more accurate than landmarks)
+data class StoredFace(
+    val id: String,
+    var name: String,
+    var embedding: FloatArray // 512-dimensional FaceNet embedding
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as StoredFace
+        return id == other.id
+    }
+    override fun hashCode(): Int = id.hashCode()
+}
 
 class FaceRecognitionModule(reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -1697,10 +1720,27 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
 
     private val faceDetector by lazy {
         val options = FaceDetectorOptions.Builder()
-            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .setMinFaceSize(0.15f)
             .build()
         FaceDetection.getClient(options)
+    }
+
+    // TensorFlow Lite Interpreter for FaceNet (Offline AI Model)
+    private val tfliteInterpreter: Interpreter by lazy {
+        val modelBuffer = loadModelFile("face_net_512.tflite")
+        val options = Interpreter.Options().apply {
+            setNumThreads(4) // Multi-threaded for better performance
+        }
+        Interpreter(modelBuffer, options)
+    }
+
+    companion object {
+        private const val INPUT_SIZE = 160 // FaceNet input: 160x160
+        private const val EMBEDDING_SIZE = 512 // FaceNet output: 512 dimensions
+        private const val TAG = "FaceRecognition"
     }
 
     init {
@@ -1709,7 +1749,7 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
 
     override fun getName(): String = "FaceRecognition"
 
-    // ✅ 1. Add or update face (camera/gallery)
+    // ✅ 1. Add or update face using FaceNet embeddings (512-dim)
     @ReactMethod
     fun addFace(imageUri: String, name: String, faceId: String, promise: Promise) {
         CoroutineScope(Dispatchers.IO).launch {
@@ -1728,21 +1768,33 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
                     return@launch
                 }
 
+                if (faces.size > 1) {
+                    promise.reject("MULTIPLE_FACES", "Multiple faces detected. Please use single face image")
+                    return@launch
+                }
+
                 val face = faces[0]
-                val landmarks = face.allLandmarks.map { Pair(it.position.x, it.position.y) }
+                
+                // Crop face from image
+                val faceBitmap = cropFaceBitmap(bitmap, face.boundingBox)
+                
+                // Get 512-dimensional embedding using FaceNet (Offline AI)
+                val embedding = getFaceEmbedding(faceBitmap)
 
                 val existing = storedFaces.find { it.id == faceId }
                 if (existing != null) {
                     existing.name = name
-                    existing.landmarks = landmarks
+                    existing.embedding = embedding
+                    Log.d(TAG, "Updated face: $faceId")
                 } else {
-                    storedFaces.add(StoredFace(faceId, name, landmarks))
+                    storedFaces.add(StoredFace(faceId, name, embedding))
+                    Log.d(TAG, "Added new face: $faceId")
                 }
 
                 saveStoredFaces()
-                promise.resolve("Face saved successfully (ID: $faceId)")
+                promise.resolve("✅ Face saved successfully (ID: $faceId)")
             } catch (e: Exception) {
-                Log.e("FaceRecognition", e.message ?: "Error adding face", e)
+                Log.e(TAG, "Error adding face", e)
                 promise.reject("ADD_FACE_ERROR", e.message)
             }
         }
@@ -1782,7 +1834,7 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
         }
     }
 
-    // ✅ 4. Check if face exists in model
+    // ✅ 4. Check if face exists using FaceNet + Cosine Similarity (Accurate!)
     @ReactMethod
     fun checkFaceExist(imageUri: String, threshold: Double, promise: Promise) {
         CoroutineScope(Dispatchers.IO).launch {
@@ -1802,45 +1854,127 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
                 }
 
                 val face = faces[0]
-                val landmarks = face.allLandmarks.map { Pair(it.position.x, it.position.y) }
+                
+                // Crop face from image
+                val faceBitmap = cropFaceBitmap(bitmap, face.boundingBox)
+                
+                // Get 512-dimensional embedding using FaceNet
+                val embedding = getFaceEmbedding(faceBitmap)
 
-                // Compare against all stored faces
-                val bestMatch = storedFaces.maxByOrNull {
-                    calculateLandmarkSimilarity(it.landmarks, landmarks)
+                // Find best match using cosine similarity
+                var bestMatch: StoredFace? = null
+                var bestSimilarity = 0.0
+
+                storedFaces.forEach { storedFace ->
+                    val similarity = cosineSimilarity(embedding, storedFace.embedding)
+                    if (similarity > bestSimilarity) {
+                        bestSimilarity = similarity
+                        bestMatch = storedFace
+                    }
                 }
-                val bestScore = bestMatch?.let {
-                    calculateLandmarkSimilarity(it.landmarks, landmarks)
-                } ?: 0.0
 
-                val isMatch = bestScore >= threshold
+                val isMatch = bestSimilarity >= threshold
+
+                Log.d(TAG, "Best match: ${bestMatch?.name}, Similarity: ${(bestSimilarity * 100).toInt()}%")
 
                 val result = WritableNativeMap().apply {
                     putBoolean("exists", isMatch)
-                    putDouble("confidence", bestScore)
-                    putString("matchedId", bestMatch?.id ?: "")
-                    putString("matchedName", bestMatch?.name ?: "")
+                    putDouble("confidence", bestSimilarity)
+                    putString("matchedId", if (isMatch) bestMatch?.id ?: "" else "")
+                    putString("matchedName", if (isMatch) bestMatch?.name ?: "" else "")
                 }
 
                 promise.resolve(result)
             } catch (e: Exception) {
-                Log.e("FaceRecognition", e.message ?: "Error checking face existence", e)
+                Log.e(TAG, "Error checking face existence", e)
                 promise.reject("CHECK_FACE_ERROR", e.message)
             }
         }
     }
 
-    // 🧮 Landmark similarity metric
-    private fun calculateLandmarkSimilarity(ref: List<Pair<Float, Float>>, curr: List<Pair<Float, Float>>): Double {
-        if (ref.size != curr.size || ref.isEmpty()) return 0.0
-        var distance = 0.0
-        ref.forEachIndexed { i, (rx, ry) ->
-            val (cx, cy) = curr[i]
-            val dx = rx - cx
-            val dy = ry - cy
-            distance += sqrt(dx * dx + dy * dy)
+    // 🧠 Get 512-dimensional face embedding using FaceNet (Offline AI Model)
+    private fun getFaceEmbedding(faceBitmap: Bitmap): FloatArray {
+        // Resize to 160x160 (FaceNet input size)
+        val resizedBitmap = Bitmap.createScaledBitmap(faceBitmap, INPUT_SIZE, INPUT_SIZE, true)
+
+        // Prepare input buffer
+        val inputBuffer = ByteBuffer.allocateDirect(4 * INPUT_SIZE * INPUT_SIZE * 3).apply {
+            order(ByteOrder.nativeOrder())
         }
-        val maxDist = 1000.0 * ref.size
-        return 1.0 - (distance / maxDist).coerceIn(0.0, 1.0)
+
+        // Normalize pixel values to [-1, 1] (FaceNet preprocessing)
+        val pixels = IntArray(INPUT_SIZE * INPUT_SIZE)
+        resizedBitmap.getPixels(pixels, 0, INPUT_SIZE, 0, 0, INPUT_SIZE, INPUT_SIZE)
+
+        for (pixel in pixels) {
+            val r = ((pixel shr 16 and 0xFF) - 127.5f) / 127.5f
+            val g = ((pixel shr 8 and 0xFF) - 127.5f) / 127.5f
+            val b = ((pixel and 0xFF) - 127.5f) / 127.5f
+
+            inputBuffer.putFloat(r)
+            inputBuffer.putFloat(g)
+            inputBuffer.putFloat(b)
+        }
+
+        // Run TensorFlow Lite inference
+        val outputBuffer = Array(1) { FloatArray(EMBEDDING_SIZE) }
+        tfliteInterpreter.run(inputBuffer, outputBuffer)
+
+        // L2 normalization for better comparison
+        val embedding = outputBuffer[0]
+        val norm = sqrt(embedding.map { it * it }.sum())
+        return embedding.map { it / norm }.toFloatArray()
+    }
+
+    // 📐 Cosine Similarity (0 to 1, higher = more similar)
+    private fun cosineSimilarity(a: FloatArray, b: FloatArray): Double {
+        if (a.size != b.size) return 0.0
+
+        var dotProduct = 0.0
+        var normA = 0.0
+        var normB = 0.0
+
+        for (i in a.indices) {
+            dotProduct += a[i] * b[i]
+            normA += a[i] * a[i]
+            normB += b[i] * b[i]
+        }
+
+        return if (normA == 0.0 || normB == 0.0) {
+            0.0
+        } else {
+            (dotProduct / (sqrt(normA) * sqrt(normB))).coerceIn(0.0, 1.0)
+        }
+    }
+
+    // 🖼️ Crop face with padding
+    private fun cropFaceBitmap(bitmap: Bitmap, boundingBox: android.graphics.Rect): Bitmap {
+        // Add 20% padding for better context
+        val padding = 0.2f
+        val width = boundingBox.width()
+        val height = boundingBox.height()
+        val paddingX = (width * padding).toInt()
+        val paddingY = (height * padding).toInt()
+
+        val left = (boundingBox.left - paddingX).coerceAtLeast(0)
+        val top = (boundingBox.top - paddingY).coerceAtLeast(0)
+        val right = (boundingBox.right + paddingX).coerceAtMost(bitmap.width)
+        val bottom = (boundingBox.bottom + paddingY).coerceAtMost(bitmap.height)
+
+        val cropWidth = right - left
+        val cropHeight = bottom - top
+
+        return Bitmap.createBitmap(bitmap, left, top, cropWidth, cropHeight)
+    }
+
+    // 📁 Load TensorFlow Lite model from assets (Offline)
+    private fun loadModelFile(modelName: String): MappedByteBuffer {
+        val fileDescriptor = context.assets.openFd(modelName)
+        val inputStream = FileInputStream(fileDescriptor.fileDescriptor)
+        val fileChannel = inputStream.channel
+        val startOffset = fileDescriptor.startOffset
+        val declaredLength = fileDescriptor.declaredLength
+        return fileChannel.map(FileChannel.MapMode.READ_ONLY, startOffset, declaredLength)
     }
 
     // 🖼️ Load bitmap from URI
@@ -1852,25 +1986,54 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
         null
     }
 
-    // 💾 Persistent storage
-    private fun loadStoredFaces() {
+    // 💾 Save faces with embeddings to SharedPreferences (Persistent & Offline)
+    private fun saveStoredFaces() {
         try {
-            val json = prefs.getString("stored_faces", null) ?: return
-            val type = object : TypeToken<MutableList<StoredFace>>() {}.type
-            val loaded: MutableList<StoredFace> = gson.fromJson(json, type)
-            storedFaces.clear()
-            storedFaces.addAll(loaded)
+            val faceDataList = storedFaces.map {
+                mapOf(
+                    "id" to it.id,
+                    "name" to it.name,
+                    "embedding" to it.embedding.toList() // Convert FloatArray to List for JSON
+                )
+            }
+            val json = gson.toJson(faceDataList)
+            prefs.edit().putString("stored_faces", json).apply()
+            Log.d(TAG, "✅ Saved ${storedFaces.size} faces with embeddings")
         } catch (e: Exception) {
-            Log.e("FaceRecognition", "Error loading stored faces", e)
+            Log.e(TAG, "Error saving faces", e)
         }
     }
 
-    private fun saveStoredFaces() {
+    // 💾 Load faces with embeddings from SharedPreferences
+    private fun loadStoredFaces() {
         try {
-            val json = gson.toJson(storedFaces)
-            prefs.edit().putString("stored_faces", json).apply()
+            val json = prefs.getString("stored_faces", null) ?: return
+            val type = object : TypeToken<List<Map<String, Any>>>() {}.type
+            val faceDataList: List<Map<String, Any>> = gson.fromJson(json, type)
+
+            storedFaces.clear()
+            faceDataList.forEach { data ->
+                val id = data["id"] as String
+                val name = data["name"] as String
+                val embeddingList = data["embedding"] as List<*>
+                val embedding = embeddingList.map { (it as Double).toFloat() }.toFloatArray()
+
+                storedFaces.add(StoredFace(id, name, embedding))
+            }
+            Log.d(TAG, "✅ Loaded ${storedFaces.size} faces with embeddings")
         } catch (e: Exception) {
-            Log.e("FaceRecognition", "Error saving faces", e)
+            Log.e(TAG, "Error loading stored faces", e)
+        }
+    }
+
+    // Clean up TensorFlow Lite interpreter when module is destroyed
+    override fun onCatalystInstanceDestroy() {
+        super.onCatalystInstanceDestroy()
+        try {
+            tfliteInterpreter.close()
+            Log.d(TAG, "TFLite interpreter closed")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing TFLite interpreter", e)
         }
     }
 }
