@@ -1673,6 +1673,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import com.facebook.react.bridge.*
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import com.google.mlkit.vision.common.InputImage
@@ -1800,6 +1801,202 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
         }
     }
 
+    // ✅ NEW: Scan folder and upload ALL images (10k+ support!)
+    @ReactMethod
+    fun scanAndUploadFolder(folderPath: String, personName: String, personId: String, promise: Promise) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                Log.d(TAG, "📁 Scanning folder: $folderPath")
+                
+                val folder = java.io.File(folderPath)
+                if (!folder.exists() || !folder.isDirectory) {
+                    promise.reject("FOLDER_NOT_FOUND", "Folder not found: $folderPath\n\nMake sure you created 'FaceRecognitionImages' folder in Downloads!")
+                    return@launch
+                }
+
+                // Find all image files recursively
+                val imageFiles = folder.walkTopDown()
+                    .filter { it.isFile }
+                    .filter { file ->
+                        val ext = file.extension.lowercase()
+                        ext in listOf("jpg", "jpeg", "png", "webp")
+                    }
+                    .toList()
+
+                if (imageFiles.isEmpty()) {
+                    promise.reject("NO_IMAGES", "No images found in folder: $folderPath")
+                    return@launch
+                }
+
+                Log.d(TAG, "✅ Found ${imageFiles.size} images in folder")
+                
+                // Convert File paths to file:// URIs
+                val imageUris = imageFiles.map { "file://${it.absolutePath}" }
+                
+                // Use existing batch upload logic
+                processBatchUpload(imageUris, personName, personId, promise)
+
+            } catch (e: Exception) {
+                Log.e(TAG, "❌ Folder scan error", e)
+                promise.reject("SCAN_ERROR", e.message ?: "Failed to scan folder")
+            }
+        }
+    }
+
+    // ✅ NEW: Batch upload multiple faces (10k+ images support)
+    @ReactMethod
+    fun addMultipleFaces(imageUrisArray: ReadableArray, personName: String, personId: String, promise: Promise) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                if (personName.isBlank() || personId.isBlank()) {
+                    promise.reject("INVALID_INPUT", "Name and Person ID cannot be empty")
+                    return@launch
+                }
+
+                val imageUris = mutableListOf<String>()
+                for (i in 0 until imageUrisArray.size()) {
+                    imageUrisArray.getString(i)?.let { imageUris.add(it) }
+                }
+                
+                processBatchUpload(imageUris, personName, personId, promise)
+            } catch (e: Exception) {
+                Log.e(TAG, "❌ Batch upload error", e)
+                promise.reject("BATCH_UPLOAD_ERROR", e.message ?: "Failed to upload")
+            }
+        }
+    }
+
+    // ✅ Shared batch upload logic
+    private suspend fun processBatchUpload(imageUris: List<String>, personName: String, personId: String, promise: Promise) {
+        try {
+            if (personName.isBlank() || personId.isBlank()) {
+                promise.reject("INVALID_INPUT", "Name and Person ID cannot be empty")
+                return
+            }
+
+            if (imageUris.isEmpty()) {
+                promise.reject("NO_IMAGES", "No images provided")
+                return
+            }
+
+            val totalImages = imageUris.size
+            var successCount = 0
+            var failedCount = 0
+            var skippedCount = 0
+            val failedImages = mutableListOf<String>()
+            val successfulImageUris = mutableListOf<String>() // Track successful URIs
+
+            Log.d(TAG, "Starting batch upload: $totalImages images for person: $personName")
+            
+            // Send start event
+            sendProgressEvent(0, totalImages, "Starting upload...")
+
+            imageUris.forEachIndexed { index, imageUri ->
+                try {
+                    val bitmap = loadBitmapFromUri(imageUri)
+                    if (bitmap == null) {
+                        failedCount++
+                        failedImages.add("Image ${index + 1}: Failed to load")
+                        sendProgressEvent(index + 1, totalImages, "Image ${index + 1}: Failed to load")
+                        return@forEachIndexed
+                    }
+
+                    val image = InputImage.fromBitmap(bitmap, 0)
+                    val faces = faceDetector.process(image).await()
+
+                    when {
+                        faces.isEmpty() -> {
+                            skippedCount++
+                            Log.d(TAG, "Image ${index + 1}: No face detected")
+                            sendProgressEvent(index + 1, totalImages, "Image ${index + 1}: No face detected")
+                        }
+                        faces.size > 1 -> {
+                            skippedCount++
+                            Log.d(TAG, "Image ${index + 1}: Multiple faces detected")
+                            sendProgressEvent(index + 1, totalImages, "Image ${index + 1}: Multiple faces detected")
+                        }
+                        else -> {
+                            val face = faces[0]
+                            val faceBitmap = cropFaceBitmap(bitmap, face.boundingBox)
+                            val embedding = getFaceEmbedding(faceBitmap)
+
+                            // Use personId + image index as unique face ID
+                            val uniqueFaceId = "${personId}_img_${index + 1}"
+                            
+                            val existing = storedFaces.find { it.id == uniqueFaceId }
+                            if (existing != null) {
+                                existing.name = personName
+                                existing.embedding = embedding
+                            } else {
+                                storedFaces.add(StoredFace(uniqueFaceId, personName, embedding))
+                            }
+
+                            successCount++
+                            successfulImageUris.add(imageUri) // Track this successful URI
+                            Log.d(TAG, "Image ${index + 1}: Processed successfully")
+                            sendProgressEvent(index + 1, totalImages, "Processed ${index + 1}/$totalImages")
+                        }
+                    }
+
+                    // Save every 50 images to prevent data loss
+                    if ((index + 1) % 50 == 0) {
+                        saveStoredFaces()
+                        Log.d(TAG, "Auto-saved after ${index + 1} images")
+                    }
+
+                } catch (e: Exception) {
+                    failedCount++
+                    failedImages.add("Image ${index + 1}: ${e.message}")
+                    Log.e(TAG, "Error processing image ${index + 1}", e)
+                    sendProgressEvent(index + 1, totalImages, "Image ${index + 1}: Error - ${e.message}")
+                }
+            }
+
+            // Final save
+            saveStoredFaces()
+
+            // Convert successful URIs to WritableArray
+            val successfulUrisArray = WritableNativeArray()
+            successfulImageUris.forEach { uri ->
+                successfulUrisArray.pushString(uri)
+            }
+
+            val resultMap = WritableNativeMap().apply {
+                putInt("total", totalImages)
+                putInt("success", successCount)
+                putInt("skipped", skippedCount)
+                putInt("failed", failedCount)
+                putArray("successfulUris", successfulUrisArray) // Add successful URIs
+                putString("message", "✅ Upload complete! Success: $successCount, Skipped: $skippedCount, Failed: $failedCount")
+            }
+
+            Log.d(TAG, "Batch upload complete: Success=$successCount, Skipped=$skippedCount, Failed=$failedCount, Successful URIs: ${successfulImageUris.size}")
+            promise.resolve(resultMap)
+
+        } catch (e: Exception) {
+            Log.e(TAG, "Error in batch upload", e)
+            promise.reject("BATCH_UPLOAD_ERROR", e.message)
+        }
+    }
+
+    // Send progress event to React Native
+    private fun sendProgressEvent(current: Int, total: Int, message: String) {
+        try {
+            val params = WritableNativeMap().apply {
+                putInt("current", current)
+                putInt("total", total)
+                putDouble("progress", if (total > 0) (current.toDouble() / total.toDouble()) * 100 else 0.0)
+                putString("message", message)
+            }
+            
+            reactApplicationContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("onFaceUploadProgress", params)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending progress event", e)
+        }
+    }
+
     // ✅ 2. List all saved faces
     @ReactMethod
     fun getAllFaces(promise: Promise) {
@@ -1831,6 +2028,21 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
             }
         } catch (e: Exception) {
             promise.reject("DELETE_FACE_ERROR", e.message)
+        }
+    }
+
+    // ✅ 3.5. Clear all faces (Delete All functionality)
+    @ReactMethod
+    fun clearAllFaces(promise: Promise) {
+        try {
+            val totalCount = storedFaces.size
+            storedFaces.clear()
+            saveStoredFaces()
+            Log.d(TAG, "Cleared all $totalCount faces")
+            promise.resolve("✅ Successfully cleared all $totalCount faces")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error clearing all faces", e)
+            promise.reject("CLEAR_ALL_ERROR", e.message)
         }
     }
 

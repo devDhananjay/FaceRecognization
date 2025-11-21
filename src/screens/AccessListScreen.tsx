@@ -847,14 +847,23 @@ import {
   Pressable,
   ActivityIndicator,
   FlatList,
+  NativeModules,
+  NativeEventEmitter,
+  PermissionsAndroid,
+  Platform,
 } from 'react-native';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import { FaceRecognitionBridge } from '../components/FaceRecognitionBridge';
 import uuid from 'react-native-uuid';
 import Realm from 'realm';
-import { Camera, Image as ImageIcon, UserPlus, Search, Image as ImageListIcon } from 'lucide-react-native';
+import { Camera, Image as ImageIcon, UserPlus, Search, Image as ImageListIcon, FolderOpen } from 'lucide-react-native';
 import { SavedImage } from '../db/realmConfig';
-import FaceMatchModal from '../components/FaceMatchModal'; 
+import FaceMatchModal from '../components/FaceMatchModal';
+
+const { FaceRecognition } = NativeModules; 
+
+// Android 13+ permission (may not be in older RN types)
+const READ_MEDIA_IMAGES = 'android.permission.READ_MEDIA_IMAGES';
 
 type ActionType = 'add' | 'match' | null;
 
@@ -876,6 +885,11 @@ export default function App() {
   const [uploadedImageUri, setUploadedImageUri] = useState<string | null>(null);
   const [matchedUserImage, setMatchedUserImage] = useState<string | null>(null);
   const [matchedConfidence, setMatchedConfidence] = useState(0);
+
+  // State for Batch Upload Progress
+  const [batchUploading, setBatchUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadMessage, setUploadMessage] = useState('');
 
   // Initialize Realm
   useEffect(() => {
@@ -908,6 +922,347 @@ export default function App() {
 
     initRealm();
   }, []);
+
+  // Listen for batch upload progress
+  useEffect(() => {
+    const eventEmitter = new NativeEventEmitter(FaceRecognition);
+    const subscription = eventEmitter.addListener('onFaceUploadProgress', (event) => {
+      setUploadProgress(event.progress);
+      setUploadMessage(event.message);
+      console.log(`Progress: ${event.progress}% - ${event.message}`);
+    });
+    return () => subscription.remove();
+  }, []);
+
+  // -------------------------------------------------
+  // FOLDER SCAN (10k+ Images) - NEW EASY METHOD!
+  // -------------------------------------------------
+  
+  // Request storage permission (for Android - handles both old and new versions)
+  const requestStoragePermission = async () => {
+    if (Platform.OS !== 'android') return true;
+
+    try {
+      // Check Android version
+      const androidVersion = Platform.Version;
+      console.log(`📱 Android Version: ${androidVersion}`);
+
+      let permissionToRequest: string;
+      let permissionName: string;
+
+      if (androidVersion >= 33) {
+        // Android 13+ (API 33+) - Use READ_MEDIA_IMAGES
+        permissionToRequest = READ_MEDIA_IMAGES;
+        permissionName = 'READ_MEDIA_IMAGES';
+      } else {
+        // Android 12 and below - Use READ_EXTERNAL_STORAGE
+        permissionToRequest = PermissionsAndroid.PERMISSIONS.READ_EXTERNAL_STORAGE;
+        permissionName = 'READ_EXTERNAL_STORAGE';
+      }
+
+      console.log(`🔐 Requesting permission: ${permissionName}`);
+
+      // First check if we already have permission
+      const checkResult = await PermissionsAndroid.check(permissionToRequest);
+      if (checkResult) {
+        console.log(`✅ Permission ${permissionName} already granted`);
+        return true;
+      }
+
+      // Request permission
+      const granted = await PermissionsAndroid.request(
+        permissionToRequest,
+        {
+          title: '📁 Storage Permission Required',
+          message: 'App needs access to read images from your device storage to upload faces.\n\nYour privacy is important - images are processed locally only.',
+          buttonNeutral: 'Ask Me Later',
+          buttonNegative: 'Cancel',
+          buttonPositive: 'Allow',
+        }
+      );
+      
+      console.log(`🔐 Permission result: ${granted}`);
+
+      if (granted === PermissionsAndroid.RESULTS.GRANTED) {
+        console.log(`✅ Storage permission ${permissionName} granted`);
+        Alert.alert(
+          '✅ Permission Granted',
+          'You can now scan folders for images!',
+          [{ text: 'OK' }]
+        );
+        return true;
+      } else if (granted === PermissionsAndroid.RESULTS.NEVER_ASK_AGAIN) {
+        console.log('❌ Permission permanently denied');
+        Alert.alert(
+          '⚠️ Permission Denied',
+          'Storage permission is permanently denied. Please enable it manually:\n\n' +
+          '1. Go to Settings\n' +
+          '2. Apps → Face Recognition\n' +
+          '3. Permissions\n' +
+          '4. Enable "Files and media" or "Photos and videos"',
+          [{ text: 'OK' }]
+        );
+        return false;
+      } else {
+        console.log('❌ Storage permission denied');
+        Alert.alert(
+          '❌ Permission Required',
+          'Storage permission is required to scan folders and upload images.',
+          [{ text: 'OK' }]
+        );
+        return false;
+      }
+    } catch (err) {
+      console.error('❌ Permission error:', err);
+      Alert.alert(
+        'Permission Error',
+        `Failed to request permission: ${err}`
+      );
+      return false;
+    }
+  };
+
+  const handleFolderScan = async () => {
+    Alert.alert(
+      'Folder Scan - Easy 100k+ Upload!',
+      'Supported paths:\n' +
+      '• /Download/FaceRecognitionImages\n' +
+      '• /Downloads/FaceRecognitionImages\n' +
+      '• /DCIM/FaceRecognitionImages',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Start Scan', onPress: startFolderScan },
+      ]
+    );
+  };
+
+  const startFolderScan = async () => {
+    if (!realm) return;
+
+    try {
+      // Request permission first
+      const hasPermission = await requestStoragePermission();
+      if (!hasPermission) {
+        return;
+      }
+
+      setBatchUploading(true);
+      setUploadProgress(0);
+      setUploadMessage('Requesting permission...');
+
+      // Try multiple possible paths
+      const possiblePaths = [
+        '/storage/emulated/0/Download/FaceRecognitionImages',
+        '/storage/emulated/0/Downloads/FaceRecognitionImages',
+        '/storage/emulated/0/DCIM/FaceRecognitionImages',
+      ];
+
+      const personName = 'Batch User';
+      const personId = 'batch_' + Date.now();
+      let result = null;
+      let successPath = '';
+
+      setUploadMessage('Scanning folders...');
+
+      // Try each path until one works
+      for (const folderPath of possiblePaths) {
+        try {
+          console.log(`📁 Trying path: ${folderPath}`);
+          setUploadMessage(`Checking: ${folderPath.split('/').pop()}...`);
+          
+          result = await FaceRecognition.scanAndUploadFolder(
+            folderPath,
+            personName,
+            personId
+          );
+          
+          successPath = folderPath;
+          console.log(`✅ Found images at: ${folderPath}`);
+          break; // Success! Exit loop
+        } catch (error: any) {
+          console.log(`❌ Path failed: ${folderPath}`, error.message);
+          continue; // Try next path
+        }
+      }
+
+      if (!result) {
+        // None of the paths worked
+        Alert.alert(
+          '❌ Folder Not Found',
+          '📁 Folder "FaceRecognitionImages" नहीं मिला!\n\n' +
+          'Please create folder in one of these locations:\n\n' +
+          '✅ Download/FaceRecognitionImages\n' +
+          '✅ Downloads/FaceRecognitionImages\n' +
+          '✅ DCIM/FaceRecognitionImages\n\n' +
+          'और उसमें images डालो।'
+        );
+        return;
+      }
+
+      console.log('✅ Folder scan complete:', result);
+
+      // Save successful images to Realm database
+      if (result.successfulUris && result.successfulUris.length > 0) {
+        try {
+          realm.write(() => {
+            result.successfulUris.forEach((uri: string, index: number) => {
+              const imageId = `${personId}_img_${index + 1}`;
+              realm.create('SavedImage', {
+                _id: imageId,
+                uri: uri,
+                name: personName,
+                createdAt: new Date(),
+              });
+            });
+          });
+          console.log(`✅ Saved ${result.successfulUris.length} images to Realm database`);
+        } catch (error) {
+          console.error('❌ Failed to save images to Realm:', error);
+        }
+      }
+
+      Alert.alert(
+        '✅ Upload Complete!',
+        `📂 Path: ${successPath.split('/').slice(-2).join('/')}\n\n` +
+        `Total: ${result.total}\n` +
+        `Success: ${result.success} ✅\n` +
+        `Skipped: ${result.skipped} ⏭️\n` +
+        `Failed: ${result.failed} ❌\n\n` +
+        `💾 Saved ${result.success} images to gallery!`,
+        [{ text: 'OK' }]
+      );
+
+    } catch (error: any) {
+      console.error('❌ Folder scan error:', error);
+      Alert.alert(
+        'Upload Failed',
+        error.message || 'Failed to scan folder'
+      );
+    } finally {
+      setBatchUploading(false);
+      setUploadProgress(0);
+      setUploadMessage('');
+    }
+  };
+
+  // -------------------------------------------------
+  // BATCH UPLOAD (Manual Selection - Legacy)
+  // -------------------------------------------------
+  const handleBatchUpload = async () => {
+    // Show instructions modal first
+    Alert.alert(
+      '📁 Batch Upload - How to Select Multiple',
+      '✅ Easy Way (Recommended):\n\n' +
+      '1. Manual select karke test karo\n' +
+      '2. Long press → tap tap to select\n' +
+      '3. Start with 50-100 images\n' +
+      '4. Then upload more batches\n\n' +
+      '⚠️ Note: "Select All" device pe depend karta hai\n' +
+      'Kuch phones me Files option milta hai picker me',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Select Images', onPress: openGalleryForBatch },
+      ]
+    );
+  };
+
+  const openGalleryForBatch = async () => {
+    try {
+      // Open with includeExtra to trigger file manager instead of gallery
+      const result = await launchImageLibrary({
+        mediaType: 'photo',
+        selectionLimit: 0, // Unlimited selection
+        quality: 0.8,
+        presentationStyle: 'fullScreen',
+        includeExtra: true, // This helps open file manager on some devices
+      });
+
+      if (result.didCancel) {
+        Alert.alert('Cancelled', 'No images selected');
+        return;
+      }
+
+      if (result.errorCode) {
+        Alert.alert('Error', result.errorMessage || 'Failed to pick images');
+        return;
+      }
+
+      const assets = result.assets;
+      if (!assets || assets.length === 0) {
+        Alert.alert('No Images', 'No images selected. Try again.');
+        return;
+      }
+
+      Alert.alert(
+        'Confirm Upload',
+        `Selected ${assets.length} images\n\n` +
+        `This will upload all ${assets.length} images.\n\n` +
+        `Continue?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Upload',
+            onPress: () => startBatchUpload(assets.map(a => a.uri!)),
+          },
+        ]
+      );
+    } catch (error: any) {
+      Alert.alert('Error', error.message || 'Failed to pick images');
+    }
+  };
+
+  const startBatchUpload = async (imageUris: string[]) => {
+    if (!realm) return;
+
+    try {
+      setBatchUploading(true);
+      setUploadProgress(0);
+      setUploadMessage('Starting upload...');
+
+      const personName = 'Default User';
+      const personId = 'person_' + Date.now();
+
+      console.log(`🚀 Starting batch upload: ${imageUris.length} images`);
+
+      const result = await FaceRecognition.addMultipleFaces(
+        imageUris,
+        personName,
+        personId
+      );
+
+      console.log('✅ Upload complete:', result);
+
+      // Save successful images to Realm
+      realm.write(() => {
+        imageUris.forEach((uri, index) => {
+          const imageId = `${personId}_img_${index + 1}`;
+          realm.create('SavedImage', {
+            _id: imageId,
+            uri: uri,
+            name: personName,
+            createdAt: new Date(),
+          });
+        });
+      });
+
+      Alert.alert(
+        '✅ Upload Complete',
+        `Total: ${result.total}\n` +
+        `Success: ${result.success}\n` +
+        `Skipped: ${result.skipped}\n` +
+        `Failed: ${result.failed}`,
+        [{ text: 'OK' }]
+      );
+
+    } catch (error: any) {
+      console.error('❌ Batch upload error:', error);
+      Alert.alert('Upload Failed', error.message || 'Failed to upload images');
+    } finally {
+      setBatchUploading(false);
+      setUploadProgress(0);
+      setUploadMessage('');
+    }
+  };
 
   // -------------------------------------------------
   // 1. Open picker modal
@@ -1065,6 +1420,51 @@ export default function App() {
   };
 
   // -------------------------------------------------
+  // 6.5. Delete all images
+  // -------------------------------------------------
+  const deleteAllImages = () => {
+    if (!realm) return;
+    
+    if (savedImages.length === 0) {
+      Alert.alert('No Images', 'There are no images to delete.');
+      return;
+    }
+    
+    Alert.alert(
+      '🗑️ Delete All Images',
+      `Are you sure you want to delete ALL ${savedImages.length} saved images?\n\nThis action cannot be undone!`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete All',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              // Delete all from Realm
+              realm.write(() => {
+                const allImages = realm.objects<SavedImage>('SavedImage');
+                realm.delete(allImages);
+              });
+
+              // Clear all faces from native module
+              await FaceRecognition.clearAllFaces();
+              
+              Alert.alert(
+                '✅ Deleted',
+                `Successfully deleted all ${savedImages.length} images!`,
+                [{ text: 'OK' }]
+              );
+            } catch (error: any) {
+              console.error('❌ Error deleting all images:', error);
+              Alert.alert('Error', error.message || 'Failed to delete all images');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // -------------------------------------------------
   // 7. Render saved image item
   // -------------------------------------------------
   const renderSavedImage = ({ item }: { item: SavedImage }) => (
@@ -1115,14 +1515,38 @@ export default function App() {
         </View>
       )}
 
+      {/* ---------- BATCH UPLOAD PROGRESS ---------- */}
+      {batchUploading && (
+        <View style={styles.progressContainer}>
+          <View style={styles.progressBox}>
+            <Text style={styles.progressTitle}>📤 Uploading {uploadMessage}</Text>
+            <View style={styles.progressBarContainer}>
+              <View style={[styles.progressBar, { width: `${uploadProgress}%` }]} />
+            </View>
+            <Text style={styles.progressText}>{uploadProgress.toFixed(1)}%</Text>
+            <ActivityIndicator size="large" color="#4F46E5" style={{ marginTop: 10 }} />
+          </View>
+        </View>
+      )}
+
       {/* ---------- ACTION BUTTONS ---------- */}
       <View style={styles.actions}>
+        <ActionButton
+          icon={<FolderOpen size={24} color="#8B5CF6" />}
+          title="Scan Folder (100k+)"
+          subtitle="Upload entire folder instantly"
+          onPress={handleFolderScan}
+          color="#8B5CF6"
+          disabled={batchUploading}
+        />
+        <View style={styles.buttonSpacer} />
         <ActionButton
           icon={<UserPlus size={24} color="#4F46E5" />}
           title="Add New Face(s)"
           subtitle="Enroll one or many persons"
           onPress={() => openImagePicker('add')}
           color="#4F46E5"
+          disabled={batchUploading}
         />
         <View style={styles.buttonSpacer} />
         <ActionButton
@@ -1131,6 +1555,7 @@ export default function App() {
           subtitle="Find existing person"
           onPress={() => openImagePicker('match')}
           color="#10B981"
+          disabled={batchUploading}
         />
         <View style={styles.buttonSpacer} />
         <ActionButton
@@ -1139,6 +1564,7 @@ export default function App() {
           subtitle={`View ${savedImages.length} saved face${savedImages.length !== 1 ? 's' : ''}`}
           onPress={openSavedImages}
           color="#F59E0B"
+          disabled={batchUploading}
         />
         <View style={{height:50}}></View>
       </View>
@@ -1187,12 +1613,22 @@ export default function App() {
         <View style={styles.imageModalContainer}>
           <View style={styles.imageModalHeader}>
             <Text style={styles.imageModalTitle}>Saved Faces ({savedImages.length})</Text>
-            <TouchableOpacity 
-              style={styles.closeModalButton} 
-              onPress={() => setImageModalVisible(false)}
-            >
-              <Text style={styles.closeModalText}>Close</Text>
-            </TouchableOpacity>
+            <View style={styles.headerButtonsContainer}>
+              {savedImages.length > 0 && (
+                <TouchableOpacity 
+                  style={styles.deleteAllButton} 
+                  onPress={deleteAllImages}
+                >
+                  <Text style={styles.deleteAllText}>Delete All</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity 
+                style={styles.closeModalButton} 
+                onPress={() => setImageModalVisible(false)}
+              >
+                <Text style={styles.closeModalText}>Close</Text>
+              </TouchableOpacity>
+            </View>
           </View>
           
           {savedImages.length === 0 ? (
@@ -1240,14 +1676,23 @@ export default function App() {
 /* -------------------------------------------------
    Reusable Action Button
    ------------------------------------------------- */
-const ActionButton = ({ icon, title, subtitle, onPress, color }: any) => (
-  <TouchableOpacity style={[styles.actionButton, { borderColor: color }]} onPress={onPress}>
+const ActionButton = ({ icon, title, subtitle, onPress, color, disabled }: any) => (
+  <TouchableOpacity 
+    style={[
+      styles.actionButton, 
+      { borderColor: color },
+      disabled && styles.disabledButton
+    ]} 
+    onPress={onPress}
+    disabled={disabled}
+    activeOpacity={disabled ? 1 : 0.7}
+  >
     <View style={[styles.iconCircle, { backgroundColor: color + '20' }]}>
       {icon}
     </View>
     <View style={styles.actionText}>
-      <Text style={styles.actionTitle}>{title}</Text>
-      <Text style={styles.actionSubtitle}>{subtitle}</Text>
+      <Text style={[styles.actionTitle, disabled && styles.disabledText]}>{title}</Text>
+      <Text style={[styles.actionSubtitle, disabled && styles.disabledText]}>{subtitle}</Text>
     </View>
   </TouchableOpacity>
 );
@@ -1392,6 +1837,22 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#1F2937',
   },
+  headerButtonsContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  deleteAllButton: {
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+    backgroundColor: '#EF4444',
+    borderRadius: 8,
+  },
+  deleteAllText: {
+    color: '#fff',
+    fontSize: 14,
+    fontWeight: '600',
+  },
   closeModalButton: {
     paddingVertical: 8,
     paddingHorizontal: 16,
@@ -1492,5 +1953,54 @@ const styles = StyleSheet.create({
     fontSize: 16,
     color: '#4F46E5',
     fontWeight: '600',
+  },
+
+  /* ---- BATCH UPLOAD PROGRESS ---- */
+  progressContainer: {
+    width: '100%',
+    marginBottom: 20,
+  },
+  progressBox: {
+    backgroundColor: '#fff',
+    borderRadius: 16,
+    padding: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 8,
+    elevation: 4,
+  },
+  progressTitle: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#1F2937',
+    textAlign: 'center',
+    marginBottom: 15,
+  },
+  progressBarContainer: {
+    height: 8,
+    backgroundColor: '#E5E7EB',
+    borderRadius: 4,
+    overflow: 'hidden',
+    marginBottom: 10,
+  },
+  progressBar: {
+    height: '100%',
+    backgroundColor: '#8B5CF6',
+    borderRadius: 4,
+  },
+  progressText: {
+    fontSize: 20,
+    fontWeight: '700',
+    color: '#8B5CF6',
+    textAlign: 'center',
+  },
+
+  /* ---- DISABLED STATES ---- */
+  disabledButton: {
+    opacity: 0.5,
+  },
+  disabledText: {
+    color: '#9CA3AF',
   },
 });
