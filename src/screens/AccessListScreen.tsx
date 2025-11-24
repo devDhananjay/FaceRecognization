@@ -1366,7 +1366,7 @@ export default function App() {
   // -------------------------------------------------
   const handleMatchFace = async (uri: string) => {
     try {
-      const result = await FaceRecognitionBridge.checkFaceExist(uri, 0.6);
+      const result = await FaceRecognitionBridge.checkFaceExist(uri, 0.85);
       if (result.exists && realm) {
         // Find the matched user's image from Realm
         const matchedImage = realm.objectForPrimaryKey<SavedImage>('SavedImage', result.matchedId);

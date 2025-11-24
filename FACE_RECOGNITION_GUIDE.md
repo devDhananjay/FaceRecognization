@@ -113,7 +113,7 @@ Your existing React Native code works as-is:
 await FaceRecognitionBridge.addFace(imageUri, name, faceId);
 
 // Check face exists (auto-upgraded to FaceNet)
-const result = await FaceRecognitionBridge.checkFaceExist(imageUri, 0.6);
+const result = await FaceRecognitionBridge.checkFaceExist(imageUri, 0.85);
 
 console.log(result);
 // {
@@ -133,11 +133,14 @@ console.log(result);
 | Threshold | Use Case | Description |
 |-----------|----------|-------------|
 | **0.3 - 0.5** | Low security | Might match similar faces |
-| **0.6 - 0.7** | ✅ **Recommended** | Good balance (Default) |
-| **0.8 - 0.9** | High security | Very strict matching |
-| **0.95+** | Ultra strict | Almost identical only |
+| **0.82** | Moderate | More flexible matching |
+| **0.85** | ✅ **Recommended** | Current default - Good for specs/angles |
+| **0.87** | Balanced | Strict but flexible |
+| **0.88** | High security | Very strict matching |
+| **0.90** | Ultra strict | Prevents false matches |
+| **0.95+** | Extreme | Almost identical only |
 
-**Current Default: 0.6** (60% similarity)
+**Current Default: 0.85** (85% similarity)
 
 ---
 
@@ -245,14 +248,14 @@ loadModelFile("mobile_face_net.tflite")
 
 ### Issue: Low accuracy
 **Solution:**
-- Increase threshold (e.g., 0.7 → 0.8)
+- Increase threshold (e.g., 0.82 → 0.88)
 - Use better quality images
 - Ensure face is not blurry
 - Add more samples per person
 
 ### Issue: Too strict matching
 **Solution:**
-- Decrease threshold (e.g., 0.8 → 0.6)
+- Decrease threshold (e.g., 0.88 → 0.82)
 - Use diverse training images (different angles, lighting)
 
 ### Issue: Slow performance
@@ -297,10 +300,10 @@ Where:
 - ✅ Good lighting
 
 ### 3. **Threshold Selection**
-- Start with 0.6
-- Increase if false positives
-- Decrease if false negatives
-- Test with real scenarios
+- Start with 0.85 (handles specs, angles, lighting)
+- Increase to 0.87-0.90 if false positives occur
+- Decrease to 0.82 if too strict
+- Test with real scenarios (with/without specs, different angles)
 
 ### 4. **Storage Management**
 - Clear old faces periodically

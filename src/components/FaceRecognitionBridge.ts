@@ -21,7 +21,7 @@ export const FaceRecognitionBridge = {
 
   checkFaceExist: (
     imageUri: string,
-    threshold: number = 0.8
+    threshold: number = 0.85
   ): Promise<{
     exists: boolean;
     confidence: number;
