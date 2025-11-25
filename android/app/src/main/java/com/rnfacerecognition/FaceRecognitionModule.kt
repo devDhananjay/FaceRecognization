@@ -1682,6 +1682,9 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.tasks.await
 import org.tensorflow.lite.Interpreter
 import java.io.FileInputStream
@@ -1711,13 +1714,41 @@ data class StoredFace(
     override fun hashCode(): Int = id.hashCode()
 }
 
+// 🚀 NEW: Lazy Face Model - stores path and generates embedding on-demand
+data class LazyFace(
+    val id: String,
+    var name: String,
+    val filePath: String,
+    var embedding: FloatArray? = null,  // Lazy loaded
+    var isProcessed: Boolean = false,
+    var processingFailed: Boolean = false,
+    var errorMessage: String? = null
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (javaClass != other?.javaClass) return false
+        other as LazyFace
+        return id == other.id
+    }
+    override fun hashCode(): Int = id.hashCode()
+}
+
 class FaceRecognitionModule(reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
 
     private val context: Context = reactApplicationContext
     private val storedFaces = mutableListOf<StoredFace>()
+    private val lazyFaces = mutableListOf<LazyFace>()  // 🚀 NEW: Lazy-loaded faces
     private val gson = Gson()
     private val prefs = reactApplicationContext.getSharedPreferences("FaceRecognitionPrefs", Context.MODE_PRIVATE)
+    
+    // 🚀 Background processing state
+    @Volatile
+    private var isBackgroundProcessing = false
+    @Volatile
+    private var backgroundProcessingProgress = 0
+    @Volatile
+    private var backgroundProcessingTotal = 0
 
     private val faceDetector by lazy {
         val options = FaceDetectorOptions.Builder()
@@ -1746,6 +1777,7 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
 
     init {
         loadStoredFaces()
+        loadLazyFaces()  // 🚀 Load lazy faces on startup
     }
 
     override fun getName(): String = "FaceRecognition"
@@ -1843,6 +1875,232 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
         }
     }
 
+    // 🚀 OPTIMIZED: Quick Folder Scan (Instant) + Background Processing
+    @ReactMethod
+    fun quickScanFolder(folderPath: String, personName: String, personId: String, promise: Promise) {
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                Log.d(TAG, "🚀 Quick scanning folder: $folderPath")
+                
+                val folder = java.io.File(folderPath)
+                if (!folder.exists() || !folder.isDirectory) {
+                    promise.reject("FOLDER_NOT_FOUND", "Folder not found: $folderPath")
+                    return@launch
+                }
+
+                // ⚡ STEP 1: Quick scan - just collect file paths (INSTANT)
+                val imageFiles = folder.walkTopDown()
+                    .filter { it.isFile }
+                    .filter { file ->
+                        val ext = file.extension.lowercase()
+                        ext in listOf("jpg", "jpeg", "png", "webp")
+                    }
+                    .toList()
+
+                if (imageFiles.isEmpty()) {
+                    promise.reject("NO_IMAGES", "No images found in folder")
+                    return@launch
+                }
+
+                val totalImages = imageFiles.size
+                Log.d(TAG, "✅ Found $totalImages images")
+                
+                // ⚡ STEP 2: Create lazy face entries (INSTANT)
+                imageFiles.forEachIndexed { index, file ->
+                    val faceId = "${personId}_img_${index + 1}"
+                    val lazyFace = LazyFace(
+                        id = faceId,
+                        name = personName,
+                        filePath = file.absolutePath,
+                        embedding = null,
+                        isProcessed = false
+                    )
+                    
+                    // Remove existing if any
+                    lazyFaces.removeIf { it.id == faceId }
+                    lazyFaces.add(lazyFace)
+                }
+                
+                saveLazyFaces() // Save paths immediately
+                
+                // ⚡ STEP 3: Return immediately (User can continue using app)
+                val result = WritableNativeMap().apply {
+                    putInt("totalImages", totalImages)
+                    putString("message", "✅ Scanned $totalImages images! Processing in background...")
+                }
+                promise.resolve(result)
+                
+                Log.d(TAG, "✅ Quick scan complete! Will start background processing after delay...")
+                
+                // 🚀 STEP 4: Start background processing after a small delay
+                // This gives React Native time to set up event listeners
+                CoroutineScope(Dispatchers.IO).launch {
+                    delay(2000) // 2 second delay to let React Native initialize
+                    Log.d(TAG, "🚀 Starting background processing now...")
+                    startBackgroundProcessing(personId, personName)
+                }
+                
+            } catch (e: Exception) {
+                Log.e(TAG, "❌ Quick scan error", e)
+                promise.reject("SCAN_ERROR", e.message ?: "Failed to scan folder")
+            }
+        }
+    }
+
+    // 🚀 Background Processing with Parallel Execution (4-6 images at once)
+    private fun startBackgroundProcessing(personId: String, personName: String) {
+        if (isBackgroundProcessing) {
+            Log.d(TAG, "⚠️ Background processing already in progress")
+            return
+        }
+        
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                isBackgroundProcessing = true
+                
+                // Get all unprocessed lazy faces for this person
+                val unprocessedFaces = lazyFaces.filter { 
+                    it.id.startsWith(personId) && !it.isProcessed && !it.processingFailed
+                }
+                
+                if (unprocessedFaces.isEmpty()) {
+                    Log.d(TAG, "✅ No faces to process")
+                    isBackgroundProcessing = false
+                    return@launch
+                }
+                
+                backgroundProcessingTotal = unprocessedFaces.size
+                backgroundProcessingProgress = 0
+                
+                Log.d(TAG, "🚀 Background processing started: ${unprocessedFaces.size} images")
+                sendBackgroundProgressEvent(0, backgroundProcessingTotal, "Starting background processing...")
+                
+                // 🚀 Process in parallel chunks (6 images at once for optimal performance)
+                val chunkSize = 6
+                unprocessedFaces.chunked(chunkSize).forEach { chunk ->
+                    // Process chunk in parallel
+                    val deferreds = chunk.map { lazyFace ->
+                        async(Dispatchers.IO) {
+                            try {
+                                // Load bitmap
+                                val bitmap = loadBitmapFromUri("file://${lazyFace.filePath}")
+                                if (bitmap == null) {
+                                    lazyFace.processingFailed = true
+                                    lazyFace.errorMessage = "Failed to load image"
+                                    return@async
+                                }
+                                
+                                // Detect face
+                                val image = InputImage.fromBitmap(bitmap, 0)
+                                val faces = faceDetector.process(image).await()
+                                
+                                if (faces.isEmpty()) {
+                                    lazyFace.processingFailed = true
+                                    lazyFace.errorMessage = "No face detected"
+                                    return@async
+                                }
+                                
+                                if (faces.size > 1) {
+                                    lazyFace.processingFailed = true
+                                    lazyFace.errorMessage = "Multiple faces detected"
+                                    return@async
+                                }
+                                
+                                // Generate embedding
+                                val face = faces[0]
+                                val faceBitmap = cropFaceBitmap(bitmap, face.boundingBox)
+                                val embedding = getFaceEmbedding(faceBitmap)
+                                
+                                // Store embedding
+                                lazyFace.embedding = embedding
+                                lazyFace.isProcessed = true
+                                
+                                Log.d(TAG, "✅ Processed: ${lazyFace.id}")
+                                
+                            } catch (e: Exception) {
+                                lazyFace.processingFailed = true
+                                lazyFace.errorMessage = e.message
+                                Log.e(TAG, "❌ Error processing ${lazyFace.id}", e)
+                            }
+                        }
+                    }
+                    // Wait for all in chunk to complete
+                    deferreds.awaitAll()
+                    
+                    // Update progress
+                    backgroundProcessingProgress += chunk.size
+                    val progressPercent = (backgroundProcessingProgress * 100) / backgroundProcessingTotal
+                    sendBackgroundProgressEvent(
+                        backgroundProcessingProgress, 
+                        backgroundProcessingTotal, 
+                        "Processing: $progressPercent% complete ($backgroundProcessingProgress/$backgroundProcessingTotal)"
+                    )
+                    
+                    // Save every chunk to prevent data loss
+                    saveLazyFaces()
+                }
+                
+                // Final save
+                saveLazyFaces()
+                
+                val successCount = unprocessedFaces.count { it.isProcessed }
+                val failedCount = unprocessedFaces.count { it.processingFailed }
+                
+                Log.d(TAG, "🎉 Background processing complete! Success: $successCount, Failed: $failedCount")
+                sendBackgroundProgressEvent(
+                    backgroundProcessingTotal, 
+                    backgroundProcessingTotal, 
+                    "✅ Complete! Processed $successCount images"
+                )
+                
+            } catch (e: Exception) {
+                Log.e(TAG, "❌ Background processing error", e)
+                sendBackgroundProgressEvent(-1, -1, "❌ Error: ${e.message}")
+            } finally {
+                isBackgroundProcessing = false
+            }
+        }
+    }
+
+    // Send background processing progress events
+    private fun sendBackgroundProgressEvent(current: Int, total: Int, message: String) {
+        try {
+            val params = WritableNativeMap().apply {
+                putInt("current", current)
+                putInt("total", total)
+                putDouble("progress", if (total > 0) (current.toDouble() / total.toDouble()) * 100 else 0.0)
+                putString("message", message)
+                putBoolean("isComplete", current == total && total > 0)
+            }
+            
+            reactApplicationContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("onBackgroundProcessingProgress", params)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending background progress event", e)
+        }
+    }
+
+    // 🚀 Send individual image processed event for real-time Realm updates
+    private fun sendImageProcessedEvent(imageId: String, imageUri: String, personName: String) {
+        try {
+            val params = WritableNativeMap().apply {
+                putString("imageId", imageId)
+                putString("imageUri", imageUri)
+                putString("personName", personName)
+                putDouble("timestamp", System.currentTimeMillis().toDouble())
+            }
+            
+            reactApplicationContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("onImageProcessed", params)
+            
+            Log.d(TAG, "📤 Sent image processed event: $imageId")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error sending image processed event", e)
+        }
+    }
+
     // ✅ NEW: Batch upload multiple faces (10k+ images support)
     @ReactMethod
     fun addMultipleFaces(imageUrisArray: ReadableArray, personName: String, personId: String, promise: Promise) {
@@ -1933,6 +2191,10 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
 
                             successCount++
                             successfulImageUris.add(imageUri) // Track this successful URI
+                            
+                            // 🚀 Send image processed event for real-time Realm update (Regular Scan)
+                            sendImageProcessedEvent(uniqueFaceId, imageUri, personName)
+                            
                             Log.d(TAG, "Image ${index + 1}: Processed successfully")
                             sendProgressEvent(index + 1, totalImages, "Processed ${index + 1}/$totalImages")
                         }
@@ -2047,11 +2309,12 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
     }
 
     // ✅ 4. Check if face exists using FaceNet + Cosine Similarity (Accurate!)
+    // 🚀 UPDATED: Now also checks lazy faces and generates embeddings on-demand
     @ReactMethod
     fun checkFaceExist(imageUri: String, threshold: Double, promise: Promise) {
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                if (storedFaces.isEmpty()) {
+                if (storedFaces.isEmpty() && lazyFaces.isEmpty()) {
                     promise.reject("NO_MODEL", "No stored faces available")
                     return@launch
                 }
@@ -2074,26 +2337,72 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
                 val embedding = getFaceEmbedding(faceBitmap)
 
                 // Find best match using cosine similarity
-                var bestMatch: StoredFace? = null
+                var bestMatchId: String? = null
+                var bestMatchName: String? = null
                 var bestSimilarity = 0.0
 
+                // Check regular stored faces
                 storedFaces.forEach { storedFace ->
                     val similarity = cosineSimilarity(embedding, storedFace.embedding)
                     if (similarity > bestSimilarity) {
                         bestSimilarity = similarity
-                        bestMatch = storedFace
+                        bestMatchId = storedFace.id
+                        bestMatchName = storedFace.name
+                    }
+                }
+
+                // 🚀 Check lazy faces (generate embeddings on-demand if needed)
+                lazyFaces.forEach { lazyFace ->
+                    // Skip if processing failed
+                    if (lazyFace.processingFailed) return@forEach
+                    
+                    // Generate embedding on-demand if not processed yet
+                    if (!lazyFace.isProcessed || lazyFace.embedding == null) {
+                        try {
+                            Log.d(TAG, "Generating on-demand embedding for: ${lazyFace.id}")
+                            val faceBitmapLazy = loadBitmapFromUri("file://${lazyFace.filePath}")
+                            if (faceBitmapLazy != null) {
+                                val imageLazy = InputImage.fromBitmap(faceBitmapLazy, 0)
+                                val facesLazy = faceDetector.process(imageLazy).await()
+                                
+                                if (facesLazy.isNotEmpty()) {
+                                    val detectedFace = facesLazy[0]
+                                    val croppedFace = cropFaceBitmap(faceBitmapLazy, detectedFace.boundingBox)
+                                    val lazyEmbedding = getFaceEmbedding(croppedFace)
+                                    
+                                    // Cache the embedding
+                                    lazyFace.embedding = lazyEmbedding
+                                    lazyFace.isProcessed = true
+                                    saveLazyFaces() // Save for future use
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Error generating on-demand embedding for ${lazyFace.id}", e)
+                            lazyFace.processingFailed = true
+                            lazyFace.errorMessage = e.message
+                        }
+                    }
+                    
+                    // Compare if embedding is available
+                    lazyFace.embedding?.let { lazyEmbedding ->
+                        val similarity = cosineSimilarity(embedding, lazyEmbedding)
+                        if (similarity > bestSimilarity) {
+                            bestSimilarity = similarity
+                            bestMatchId = lazyFace.id
+                            bestMatchName = lazyFace.name
+                        }
                     }
                 }
 
                 val isMatch = bestSimilarity >= threshold
 
-                Log.d(TAG, "Best match: ${bestMatch?.name}, Similarity: ${(bestSimilarity * 100).toInt()}%")
+                Log.d(TAG, "Best match: $bestMatchName, Similarity: ${(bestSimilarity * 100).toInt()}%")
 
                 val result = WritableNativeMap().apply {
                     putBoolean("exists", isMatch)
                     putDouble("confidence", bestSimilarity)
-                    putString("matchedId", if (isMatch) bestMatch?.id ?: "" else "")
-                    putString("matchedName", if (isMatch) bestMatch?.name ?: "" else "")
+                    putString("matchedId", if (isMatch) bestMatchId ?: "" else "")
+                    putString("matchedName", if (isMatch) bestMatchName ?: "" else "")
                 }
 
                 promise.resolve(result)
@@ -2235,6 +2544,54 @@ class FaceRecognitionModule(reactContext: ReactApplicationContext) :
             Log.d(TAG, "✅ Loaded ${storedFaces.size} faces with embeddings")
         } catch (e: Exception) {
             Log.e(TAG, "Error loading stored faces", e)
+        }
+    }
+
+    // 🚀 Save lazy faces (with optional embeddings) to SharedPreferences
+    private fun saveLazyFaces() {
+        try {
+            val lazyFaceDataList = lazyFaces.map {
+                mapOf(
+                    "id" to it.id,
+                    "name" to it.name,
+                    "filePath" to it.filePath,
+                    "embedding" to it.embedding?.toList(), // Null if not processed yet
+                    "isProcessed" to it.isProcessed,
+                    "processingFailed" to it.processingFailed,
+                    "errorMessage" to it.errorMessage
+                )
+            }
+            val json = gson.toJson(lazyFaceDataList)
+            prefs.edit().putString("lazy_faces", json).apply()
+            Log.d(TAG, "✅ Saved ${lazyFaces.size} lazy faces")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error saving lazy faces", e)
+        }
+    }
+
+    // 🚀 Load lazy faces (with optional embeddings) from SharedPreferences
+    private fun loadLazyFaces() {
+        try {
+            val json = prefs.getString("lazy_faces", null) ?: return
+            val type = object : TypeToken<List<Map<String, Any?>>>() {}.type
+            val lazyFaceDataList: List<Map<String, Any?>> = gson.fromJson(json, type)
+
+            lazyFaces.clear()
+            lazyFaceDataList.forEach { data ->
+                val id = data["id"] as String
+                val name = data["name"] as String
+                val filePath = data["filePath"] as String
+                val embeddingList = data["embedding"] as? List<*>
+                val embedding = embeddingList?.map { (it as Double).toFloat() }?.toFloatArray()
+                val isProcessed = data["isProcessed"] as? Boolean ?: false
+                val processingFailed = data["processingFailed"] as? Boolean ?: false
+                val errorMessage = data["errorMessage"] as? String
+
+                lazyFaces.add(LazyFace(id, name, filePath, embedding, isProcessed, processingFailed, errorMessage))
+            }
+            Log.d(TAG, "✅ Loaded ${lazyFaces.size} lazy faces")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading lazy faces", e)
         }
     }
 

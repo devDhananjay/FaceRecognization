@@ -834,7 +834,7 @@
 
 
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -851,7 +851,11 @@ import {
   NativeEventEmitter,
   PermissionsAndroid,
   Platform,
+  Dimensions,
+  Animated,
+  InteractionManager,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { launchCamera, launchImageLibrary } from 'react-native-image-picker';
 import { FaceRecognitionBridge } from '../components/FaceRecognitionBridge';
 import uuid from 'react-native-uuid';
@@ -890,6 +894,17 @@ export default function App() {
   const [batchUploading, setBatchUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadMessage, setUploadMessage] = useState('');
+
+  // 🚀 State for Background Processing (Quick Scan)
+  const [backgroundProcessing, setBackgroundProcessing] = useState(false);
+  const [backgroundProgress, setBackgroundProgress] = useState(0);
+  const [backgroundMessage, setBackgroundMessage] = useState('');
+  const [backgroundTotal, setBackgroundTotal] = useState(0);
+  const [backgroundCurrent, setBackgroundCurrent] = useState(0);
+  const [showPersistentBar, setShowPersistentBar] = useState(false);
+  
+  // Animated value for smooth progress bar
+  const progressAnim = useRef(new Animated.Value(0)).current;
 
   // Initialize Realm
   useEffect(() => {
@@ -933,6 +948,141 @@ export default function App() {
     });
     return () => subscription.remove();
   }, []);
+
+  // 🚀 Save background progress to AsyncStorage
+  const saveBackgroundProgress = async (progress: number, current: number, total: number, isComplete: boolean) => {
+    try {
+      await AsyncStorage.setItem('bg_progress', JSON.stringify({
+        progress,
+        current,
+        total,
+        isComplete,
+        timestamp: Date.now(),
+      }));
+    } catch (e) {
+      console.error('Failed to save background progress:', e);
+    }
+  };
+
+  // 🚀 Load background progress from AsyncStorage on startup
+  useEffect(() => {
+    const loadProgress = async () => {
+      try {
+        const saved = await AsyncStorage.getItem('bg_progress');
+        if (saved) {
+          const data = JSON.parse(saved);
+          
+          // Show persistent bar if not complete and recent (within last 24 hours)
+          const isRecent = (Date.now() - data.timestamp) < (24 * 60 * 60 * 1000);
+          
+          if (!data.isComplete && isRecent && data.total > 0) {
+            setBackgroundProgress(data.progress);
+            setBackgroundCurrent(data.current);
+            setBackgroundTotal(data.total);
+            setShowPersistentBar(true);
+            
+            // Animate to saved progress
+            Animated.timing(progressAnim, {
+              toValue: data.progress,
+              duration: 500,
+              useNativeDriver: false,
+            }).start();
+          } else if (data.isComplete) {
+            // Clear storage if complete
+            await AsyncStorage.removeItem('bg_progress');
+          }
+        }
+      } catch (e) {
+        console.error('Failed to load background progress:', e);
+      }
+    };
+    
+    loadProgress();
+  }, []);
+
+  // 🚀 Listen for background processing progress (Quick Scan)
+  useEffect(() => {
+    const eventEmitter = new NativeEventEmitter(FaceRecognition);
+    const subscription = eventEmitter.addListener('onBackgroundProcessingProgress', (event) => {
+      const progress = event.progress;
+      const current = event.current;
+      const total = event.total;
+      const isComplete = event.isComplete;
+      
+      setBackgroundProgress(progress);
+      setBackgroundMessage(event.message);
+      setBackgroundCurrent(current);
+      setBackgroundTotal(total);
+      
+      // Show persistent bar when processing
+      if (current > 0 && total > 0) {
+        setShowPersistentBar(true);
+      }
+      
+      // Animate progress bar smoothly
+      Animated.timing(progressAnim, {
+        toValue: progress,
+        duration: 300,
+        useNativeDriver: false,
+      }).start();
+      
+      // Update background processing status
+      if (isComplete) {
+        setBackgroundProcessing(false);
+        console.log(`✅ Background processing complete!`);
+        
+        // Keep bar visible for 3 seconds, then hide
+        setTimeout(() => {
+          setShowPersistentBar(false);
+          AsyncStorage.removeItem('bg_progress'); // Clear storage
+        }, 3000);
+      } else if (current > 0) {
+        setBackgroundProcessing(true);
+      }
+      
+      // Save progress persistently
+      saveBackgroundProgress(progress, current, total, isComplete);
+      
+      console.log(`🚀 Background Progress: ${progress.toFixed(0)}% - ${event.message}`);
+    });
+    return () => subscription.remove();
+  }, [progressAnim]);
+
+  // 🚀 Listen for individual image processed events (Real-time Realm updates for Regular Scan)
+  useEffect(() => {
+    if (!realm) return;
+
+    const eventEmitter = new NativeEventEmitter(FaceRecognition);
+    const subscription = eventEmitter.addListener('onImageProcessed', (event) => {
+      try {
+        const { imageId, imageUri, personName } = event;
+        console.log(`📥 Image processed: ${imageId}`);
+        
+        // Simple direct write - works fine for Regular Scan (slower processing)
+        setTimeout(() => {
+          try {
+            if (realm && !realm.isClosed) {
+              realm.write(() => {
+                realm.create('SavedImage', {
+                  _id: imageId,
+                  uri: imageUri,
+                  name: personName,
+                  createdAt: new Date(),
+                }, 'modified');
+              });
+              console.log(`✅ Saved: ${imageId}`);
+            }
+          } catch (err: any) {
+            console.error(`❌ Save error: ${err.message}`);
+          }
+        }, 0);
+      } catch (error: any) {
+        console.error('❌ Event error:', error.message);
+      }
+    });
+
+    return () => subscription.remove();
+  }, [realm]);
 
   // -------------------------------------------------
   // FOLDER SCAN (10k+ Images) - NEW EASY METHOD!
@@ -1023,17 +1173,8 @@ export default function App() {
   };
 
   const handleFolderScan = async () => {
-    Alert.alert(
-      'Folder Scan - Easy 100k+ Upload!',
-      'Supported paths:\n' +
-      '• /Download/FaceRecognitionImages\n' +
-      '• /Downloads/FaceRecognitionImages\n' +
-      '• /DCIM/FaceRecognitionImages',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Start Scan', onPress: startFolderScan },
-      ]
-    );
+    // Directly call regular scan - Quick scan disabled due to crashes
+    startFolderScan();
   };
 
   const startFolderScan = async () => {
@@ -1070,7 +1211,7 @@ export default function App() {
           console.log(`📁 Trying path: ${folderPath}`);
           setUploadMessage(`Checking: ${folderPath.split('/').pop()}...`);
           
-          result = await FaceRecognition.scanAndUploadFolder(
+          result = await FaceRecognitionBridge.scanAndUploadFolder(
             folderPath,
             personName,
             personId
@@ -1142,6 +1283,127 @@ export default function App() {
       setBatchUploading(false);
       setUploadProgress(0);
       setUploadMessage('');
+    }
+  };
+
+  // 🚀 OPTIMIZED: Quick Folder Scan (Instant Sync + Background Processing)
+  const startQuickFolderScan = async () => {
+    console.log('🚀 startQuickFolderScan called');
+    
+    if (!realm) {
+      console.error('❌ Realm not initialized');
+      Alert.alert('Error', 'Database not ready. Please restart the app.');
+      return;
+    }
+
+    try {
+      console.log('📝 Step 1: Requesting storage permission...');
+      // Request permission first
+      const hasPermission = await requestStoragePermission();
+      if (!hasPermission) {
+        console.log('❌ Permission denied');
+        return;
+      }
+      console.log('✅ Permission granted');
+
+      setLoading(true);
+      setLoadingMsg('Quick scanning...');
+
+      // Try multiple possible paths
+      const possiblePaths = [
+        '/storage/emulated/0/Download/FaceRecognitionImages',
+        '/storage/emulated/0/Downloads/FaceRecognitionImages',
+        '/storage/emulated/0/DCIM/FaceRecognitionImages',
+      ];
+
+      const personName = 'Batch User';
+      const personId = 'batch_' + Date.now();
+      let result = null;
+      let successPath = '';
+
+      console.log('📝 Step 2: Scanning folders...');
+      // Try each path until one works
+      for (const folderPath of possiblePaths) {
+        try {
+          console.log(`📁 Trying path: ${folderPath}`);
+          
+          result = await FaceRecognitionBridge.quickScanFolder(
+            folderPath,
+            personName,
+            personId
+          );
+          
+          successPath = folderPath;
+          console.log(`✅ Quick scan success at: ${folderPath}`);
+          console.log(`📊 Result:`, JSON.stringify(result));
+          break; // Success! Exit loop
+        } catch (error: any) {
+          console.log(`❌ Path failed: ${folderPath}`, error.message);
+          continue; // Try next path
+        }
+      }
+
+      if (!result) {
+        // None of the paths worked
+        console.log('❌ No valid folder path found');
+        Alert.alert(
+          '❌ Folder Not Found',
+          '📁 Folder "FaceRecognitionImages" नहीं मिला!\n\n' +
+          'Please create folder in one of these locations:\n\n' +
+          '✅ Download/FaceRecognitionImages\n' +
+          '✅ Downloads/FaceRecognitionImages\n' +
+          '✅ DCIM/FaceRecognitionImages\n\n' +
+          'और उसमें images डालो।'
+        );
+        return;
+      }
+
+      console.log('📝 Step 3: Processing result...');
+      console.log('✅ Quick scan result:', JSON.stringify(result));
+
+      // No need to create placeholders - images will be saved in real-time as they're processed
+      console.log(`🚀 Background processing will save ${result.totalImages} images in real-time`);
+
+      console.log('📝 Step 4: Showing success alert FIRST...');
+      // Show success message BEFORE starting background processing to avoid race conditions
+      Alert.alert(
+        '✅ Quick Scan Complete!',
+        `📂 Path: ${successPath.split('/').slice(-2).join('/')}\n\n` +
+        `📁 Found: ${result.totalImages} images\n\n` +
+        `🚀 Background Processing Will Start!\n` +
+        `You can continue using the app.\n` +
+        `Progress will show in notification area.`,
+        [{
+          text: 'OK',
+          onPress: () => {
+            console.log('📝 Step 5: Alert dismissed, now setting up background processing...');
+            // Set background processing state AFTER user dismisses alert
+            setTimeout(() => {
+              setBackgroundProcessing(true);
+              setBackgroundTotal(result.totalImages);
+              setBackgroundCurrent(0);
+              setBackgroundProgress(0);
+              setBackgroundMessage('Starting background processing...');
+              console.log('✅ Background processing state set successfully');
+            }, 100);
+          }
+        }]
+      );
+      console.log('✅ Alert shown, waiting for user to dismiss');
+
+    } catch (error: any) {
+      console.error('❌ Quick scan error at some step');
+      console.error('❌ Error details:', error);
+      console.error('❌ Error message:', error.message);
+      console.error('❌ Error stack:', error.stack);
+      Alert.alert(
+        'Scan Failed',
+        `Error: ${error.message || 'Failed to scan folder'}\n\nCheck console for details.`
+      );
+    } finally {
+      console.log('🧹 Cleaning up loading state');
+      setLoading(false);
+      setLoadingMsg('');
     }
   };
 
@@ -1496,9 +1758,41 @@ export default function App() {
 
   
   return (
-    <ScrollView  contentContainerStyle={styles.container}>
-      <Text style={styles.title}>Face Recognition</Text>
-      <Text style={styles.subtitle}>Add or identify faces securely</Text>
+    <View style={{ flex: 1 }}>
+      {/* 🌈 PERSISTENT MULTICOLOR PROGRESS BAR (Top) */}
+      {showPersistentBar && (
+        <View style={styles.persistentBarContainer}>
+          <Animated.View
+            style={[
+              styles.persistentBar,
+              {
+                width: progressAnim.interpolate({
+                  inputRange: [0, 100],
+                  outputRange: ['0%', '100%'],
+                }),
+              },
+            ]}
+          >
+            {/* Multicolor gradient effect using multiple segments */}
+            <View style={styles.gradientSegment1} />
+            <View style={styles.gradientSegment2} />
+            <View style={styles.gradientSegment3} />
+          </Animated.View>
+          
+          {/* Progress text overlay */}
+          {backgroundProcessing && (
+            <View style={styles.persistentBarTextContainer}>
+              <Text style={styles.persistentBarText}>
+                🚀 Syncing: {backgroundCurrent}/{backgroundTotal} ({backgroundProgress.toFixed(0)}%)
+              </Text>
+            </View>
+          )}
+        </View>
+      )}
+      
+      <ScrollView contentContainerStyle={styles.container}>
+        <Text style={styles.title}>Face Recognition</Text>
+        <Text style={styles.subtitle}>Add or identify faces securely</Text>
 
       {/* ---------- MATCH IMAGE PREVIEW (ONLY) ---------- */}
       {matchImageUri ? (
@@ -1525,6 +1819,26 @@ export default function App() {
             </View>
             <Text style={styles.progressText}>{uploadProgress.toFixed(1)}%</Text>
             <ActivityIndicator size="large" color="#4F46E5" style={{ marginTop: 10 }} />
+          </View>
+        </View>
+      )}
+
+      {/* 🚀 BACKGROUND PROCESSING PROGRESS */}
+      {backgroundProcessing && (
+        <View style={styles.progressContainer}>
+          <View style={[styles.progressBox, { backgroundColor: '#10B981' }]}>
+            <Text style={styles.progressTitle}>🚀 Background Processing</Text>
+            <Text style={styles.progressSubtitle}>{backgroundMessage}</Text>
+            <View style={styles.progressBarContainer}>
+              <View style={[styles.progressBar, { width: `${backgroundProgress}%`, backgroundColor: '#059669' }]} />
+            </View>
+            <Text style={styles.progressText}>
+              {backgroundProgress.toFixed(0)}% ({backgroundCurrent}/{backgroundTotal})
+            </Text>
+            <ActivityIndicator size="small" color="#fff" style={{ marginTop: 8 }} />
+            <Text style={[styles.progressSubtitle, { marginTop: 8, fontSize: 12 }]}>
+              ✅ You can continue using the app
+            </Text>
           </View>
         </View>
       )}
@@ -1669,7 +1983,8 @@ export default function App() {
         matchedUserImage={matchedUserImage}
         confidence={matchedConfidence}
       />
-    </ScrollView>
+      </ScrollView>
+    </View>
   );
 }
 
@@ -1977,6 +2292,13 @@ const styles = StyleSheet.create({
     textAlign: 'center',
     marginBottom: 15,
   },
+  progressSubtitle: {
+    fontSize: 13,
+    color: '#fff',
+    textAlign: 'center',
+    marginBottom: 10,
+    opacity: 0.9,
+  },
   progressBarContainer: {
     height: 8,
     backgroundColor: '#E5E7EB',
@@ -1994,6 +2316,51 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#8B5CF6',
     textAlign: 'center',
+  },
+
+  /* ---- 🌈 PERSISTENT MULTICOLOR PROGRESS BAR ---- */
+  persistentBarContainer: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    height: 3,
+    backgroundColor: '#E5E7EB',
+    zIndex: 9999,
+    overflow: 'hidden',
+  },
+  persistentBar: {
+    height: '100%',
+    flexDirection: 'row',
+    overflow: 'hidden',
+  },
+  gradientSegment1: {
+    flex: 1,
+    backgroundColor: '#8B5CF6', // Purple
+  },
+  gradientSegment2: {
+    flex: 1,
+    backgroundColor: '#10B981', // Green
+  },
+  gradientSegment3: {
+    flex: 1,
+    backgroundColor: '#3B82F6', // Blue
+  },
+  persistentBarTextContainer: {
+    position: 'absolute',
+    top: 3,
+    left: 0,
+    right: 0,
+    backgroundColor: 'rgba(139, 92, 246, 0.95)',
+    paddingVertical: 4,
+    paddingHorizontal: 8,
+    zIndex: 10000,
+  },
+  persistentBarText: {
+    fontSize: 11,
+    color: '#fff',
+    textAlign: 'center',
+    fontWeight: '600',
   },
 
   /* ---- DISABLED STATES ---- */
